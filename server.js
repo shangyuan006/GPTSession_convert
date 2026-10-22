@@ -23,6 +23,7 @@ const MAX_PROVIDER_BODY_BYTES = 1024 * 1024;
 const STATIC_ASSETS = new Map([
   ['/static/app.css', { file: path.join(__dirname, 'static', 'app.css'), type: 'text/css; charset=utf-8' }],
   ['/static/app.js', { file: path.join(__dirname, 'static', 'app.js'), type: 'text/javascript; charset=utf-8' }],
+  ['/static/credentials.js', { file: path.join(__dirname, 'static', 'credentials.js'), type: 'text/javascript; charset=utf-8' }],
   ['/static/jwks.js', { file: path.join(__dirname, 'static', 'jwks.js'), type: 'text/javascript; charset=utf-8' }]
 ]);
 

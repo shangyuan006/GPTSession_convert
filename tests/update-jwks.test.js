@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 
 const {
   parseDateArgument,
@@ -11,6 +13,13 @@ const {
 
 const openai = { keys: [{ kty: 'RSA', kid: 'openai-key', alg: 'RS256', use: 'sig', n: 'modulus', e: 'AQAB' }] };
 const xai = { keys: [{ kty: 'EC', kid: 'xai-key', alg: 'ES256', use: 'sig', crv: 'P-256', x: 'eA', y: 'eQ' }] };
+
+test('the committed offline snapshot has valid OpenAI and xAI key contracts', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'jwks.js'), 'utf8');
+  const snapshot = parseSnapshot(source);
+  assert.ok(snapshot.openai.keys.length > 0);
+  assert.ok(snapshot.xai.keys.length > 0);
+});
 
 test('validates supported JWKS shapes and rejects duplicate or malformed keys', () => {
   assert.deepEqual(validateJwks('openai', openai), openai);

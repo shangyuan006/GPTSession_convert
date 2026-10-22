@@ -4,8 +4,10 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const zlib = require('node:zlib');
+const path = require('node:path');
+const projectRoot = path.join(__dirname, '..');
 
-function createHarness() {
+function createHarness({ savedOauth, fetchImpl } = {}) {
   const elements = new Map();
   const defaults = new Set(['prettyCheck', 'normalizeCheck', 'verifyCheck', 'rejectForgedCheck']);
   const createElement = id => ({
@@ -18,11 +20,12 @@ function createHarness() {
     style: {},
     dataset: {},
     listeners: {},
+    attributes: {},
     classList: { add() {}, remove() {}, toggle() {} },
     addEventListener(type, handler) { this.listeners[type] = handler; },
     click() { return this.listeners.click?.({ target: this }); },
     scrollIntoView() {},
-    setAttribute() {},
+    setAttribute(name, value) { this.attributes[name] = value; },
     select() {},
     remove() {}
   });
@@ -38,6 +41,7 @@ function createHarness() {
     querySelectorAll: () => []
   };
   const storage = new Map();
+  if (savedOauth) storage.set('session-forge.oauth', JSON.stringify(savedOauth));
   const context = {
     console,
     document,
@@ -49,7 +53,7 @@ function createHarness() {
       setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)
     },
-    fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+    fetch: fetchImpl || (async () => ({ ok: true, status: 200, json: async () => ({}) })),
     crypto: crypto.webcrypto,
     Blob,
     Response,
@@ -67,9 +71,9 @@ function createHarness() {
   };
   context.globalThis = context;
   const vmContext = vm.createContext(context);
-  const html = fs.readFileSync('index.html', 'utf8');
+  const html = fs.readFileSync(path.join(projectRoot, 'index.html'), 'utf8');
   const scriptFiles = Array.from(html.matchAll(/<script src="([^"]+)"/g), match => match[1]);
-  scriptFiles.forEach(file => vm.runInContext(fs.readFileSync(file, 'utf8'), vmContext, { filename: file }));
+  scriptFiles.forEach(file => vm.runInContext(fs.readFileSync(path.join(projectRoot, file), 'utf8'), vmContext, { filename: file }));
   return { context: vmContext, core: vmContext.SessionForgeCore, getElement };
 }
 
@@ -89,7 +93,7 @@ async function signedRs256Token(key, kid, payload) {
   return `${input}.${Buffer.from(signature).toString('base64url')}`;
 }
 
-test('scripts initialize and complete a passthrough conversion', async () => {
+test('disabling derived fields still converts to the selected target format', async () => {
   const harness = createHarness();
   harness.getElement('inputText').value = '{"access_token":"opaque-access","refresh_token":"opaque-refresh"}';
   harness.getElement('normalizeCheck').checked = false;
@@ -97,6 +101,8 @@ test('scripts initialize and complete a passthrough conversion', async () => {
 
   assert.equal(harness.getElement('statusText').textContent, 'DONE');
   assert.match(harness.getElement('outputBox').textContent, /opaque-access/);
+  assert.equal(JSON.parse(harness.core.getState().result).type, 'codex');
+  assert.equal(harness.core.getState().batchAccounts.length, 1);
 });
 
 test('strict input parsing rejects damaged structured data but permits a bare token', () => {
@@ -139,9 +145,11 @@ test('target changes and failed conversions invalidate every cached result', asy
 
 test('OAuth success replaces stale batch output used by JSONL and ZIP downloads', async () => {
   const harness = createHarness();
+  harness.context.setRoute('codexmanager', 'cpa');
   harness.core.storeResultStateV2('{"old":true}', [{ old: true }], [{ access_token: 'old' }]);
   vm.runInContext("oauthState.verifier = 'V'.repeat(96); oauthState.nonce = '';", harness.context);
   harness.getElement('oauthCode').value = 'demo-code';
+  harness.getElement('oauthCode').listeners.input();
   harness.context.fetch = async () => ({
     ok: true,
     status: 200,
@@ -153,6 +161,171 @@ test('OAuth success replaces stale batch output used by JSONL and ZIP downloads'
   assert.equal(state.batchOutputs.length, 1);
   assert.equal(state.batchOutputs[0].access_token, 'new-access');
   assert.equal(state.batchAccounts[0].access_token, 'new-access');
+  assert.equal(harness.getElement('outputBox').textContent, state.result);
+  assert.match(harness.getElement('oauthOutput').textContent, /已生成含 refresh_token/);
+  assert.doesNotMatch(harness.getElement('oauthOutput').textContent, /new-access/);
+  assert.equal(harness.getElement('oauthCopyBtn').disabled, false);
+  let copied;
+  harness.context.navigator.clipboard = { writeText: async value => { copied = value; } };
+  await harness.getElement('oauthCopyBtn').click();
+  assert.equal(copied, state.result);
+  assert.equal(harness.getElement('statusText').textContent, 'DONE');
+  assert.equal(harness.getElement('byteCount').textContent, new Blob([state.result]).size);
+  assert.match(harness.getElement('verificationBar').innerHTML, /非 JWT Token/);
+  assert.deepEqual(plain(state.resultRoute), { source: 'session', target: 'cpa' });
+  assert.equal(state.history[0].source, 'session');
+});
+
+test('disabling field completion never bypasses JWT verification or export blocking', async () => {
+  const harness = createHarness();
+  harness.getElement('normalizeCheck').checked = false;
+  const token = `${base64url({ alg: 'RS256', kid: 'missing' })}.${base64url({ exp: 1 })}.c2ln`;
+  harness.getElement('inputText').value = JSON.stringify({ access_token: token });
+  await harness.context.runConversion();
+  assert.equal(harness.core.getState().result, null);
+  assert.equal(harness.getElement('statusText').textContent, 'ERROR');
+  assert.match(harness.getElement('conversionError').textContent, /JWKS/);
+  assert.match(harness.getElement('verificationBar').innerHTML, /UNVERIFIABLE/);
+});
+
+test('claim completion respects its switch and decodes Unicode metadata correctly', () => {
+  const { core } = createHarness();
+  const token = `${base64url({})}.${base64url({ email: '测试@example.com', exp: 2000000000 })}.c2ln`;
+  const completed = core.canonicalize({ access_token: token }, 'session');
+  const explicitOnly = core.canonicalize({ access_token: token, email: 'explicit@example.com' }, 'session', { deriveFields: false });
+  assert.equal(completed.email, '测试@example.com');
+  assert.equal(completed.expired, new Date(2000000000000).toISOString());
+  assert.equal(explicitOnly.email, 'explicit@example.com');
+  assert.equal(explicitOnly.expired, '');
+});
+
+test('distinct Grok accounts survive batch conversion and conflicting keys block export', async () => {
+  const harness = createHarness();
+  harness.context.setRoute('grok', 'grok2api');
+  const accounts = [
+    { access_token: 'xai-first', user_id: 'one' },
+    { access_token: 'xai-second', user_id: 'two' }
+  ];
+  harness.getElement('inputText').value = JSON.stringify(accounts);
+  await harness.context.runConversion();
+  const result = JSON.parse(harness.core.getState().result);
+  assert.equal(Object.keys(result).length, 2);
+  assert.equal(result['https://auth.x.ai::one'].key, 'xai-first');
+  assert.equal(result['https://auth.x.ai::two'].key, 'xai-second');
+
+  accounts[1].user_id = 'one';
+  harness.getElement('inputText').value = JSON.stringify(accounts);
+  await harness.context.runConversion();
+  assert.equal(harness.core.getState().result, null);
+  assert.equal(harness.core.getState().batchOutputs.length, 0);
+  assert.match(harness.getElement('conversionError').textContent, /字典键重复/);
+  assert.match(harness.getElement('verificationBar').innerHTML, /验签完成 · 未导出配置/);
+  assert.doesNotMatch(harness.getElement('verificationBar').innerHTML, /等待转换/);
+});
+
+test('Grok map identity survives expansion and contradictory identity is rejected', () => {
+  const harness = createHarness();
+  const helpers = harness.context.SessionForgeCredentials;
+  const map = { 'https://auth.x.ai::map-user': { key: 'xai-token' } };
+  const [expanded] = helpers.expandRecords(map, 'grok');
+  const account = harness.core.canonicalize(expanded, 'grok');
+  assert.equal(account.user_id, 'map-user');
+  assert.equal(account.issuer, 'https://auth.x.ai');
+  assert.deepEqual(Object.keys(harness.core.renderTarget(account, 'grok')), Object.keys(map));
+  assert.throws(() => helpers.expandRecords({ 'https://auth.x.ai::one': { key: 'token', user_id: 'two' } }, 'grok'), /身份不一致/);
+});
+
+test('indexed dedupe preserves credential conflicts, enriches compatible records and reports metadata conflicts', () => {
+  const { context } = createHarness();
+  const result = context.SessionForgeCredentials.dedupe([
+    { provider: 'openai', access_token: 'a', email: 'first@example.com' },
+    { provider: 'openai', access_token: 'a', refresh_token: 'r', email: 'other@example.com' },
+    { provider: 'openai', refresh_token: 'r', account_id: 'acct' },
+    { provider: 'openai', access_token: 'different', refresh_token: 'r' },
+    { provider: 'xai', access_token: 'a' }
+  ]);
+  assert.equal(result.accounts.length, 3);
+  assert.equal(result.merged, 2);
+  assert.equal(result.conflicts, 1);
+  assert.equal(result.accounts[0].email, 'first@example.com');
+  assert.equal(result.accounts[0].account_id, 'acct');
+  assert.equal(result.accounts[1].access_token, 'different');
+});
+
+test('nested and pasted records cannot bypass the expanded record limit', async () => {
+  const harness = createHarness();
+  harness.context.setRoute('sub2api', 'cpa');
+  const input = { accounts: Array.from({ length: 10001 }, () => ({ credentials: { access_token: 'opaque' } })) };
+  harness.getElement('inputText').value = JSON.stringify(input);
+  await harness.context.runConversion();
+  assert.equal(harness.core.getState().result, null);
+  assert.match(harness.getElement('conversionError').textContent, /10000/);
+  assert.throws(() => harness.context.SessionForgeCredentials.expandRecords(input.accounts, 'session'), /10000/);
+});
+
+test('conversion completion cannot restore results after clearing, routing or option changes', async () => {
+  for (const change of ['clear', 'target', 'option']) {
+    const harness = createHarness();
+    let finishVerification;
+    harness.context.verificationGate = new Promise(resolve => { finishVerification = resolve; });
+    vm.runInContext("verifyCanonicalV2 = async () => { await verificationGate; return { status: 'verified', reason: 'signature_valid' }; };", harness.context);
+    harness.getElement('inputText').value = '{"access_token":"old-access"}';
+    const conversion = harness.context.runConversion();
+    if (change === 'clear') harness.getElement('clearBtn').click();
+    if (change === 'target') harness.getElement('targetFormat').listeners.change({ target: { value: 'sub2api' } });
+    if (change === 'option') harness.getElement('normalizeCheck').listeners.change();
+    finishVerification();
+    await conversion;
+    assert.equal(harness.core.getState().result, null, change);
+    assert.equal(harness.getElement('statusText').textContent, 'IDLE', change);
+    assert.equal(harness.core.getState().history.length, 0, change);
+  }
+});
+
+test('batch verification limits concurrent work and stops queuing after invalidation', async () => {
+  const { context } = createHarness();
+  let active = 0;
+  let peak = 0;
+  let current = true;
+  let started = 0;
+  const result = await context.SessionForgeCredentials.mapConcurrent(Array.from({ length: 100 }, (_, i) => i), async value => {
+    active += 1;
+    started += 1;
+    peak = Math.max(peak, active);
+    await Promise.resolve();
+    current = false;
+    active -= 1;
+    return value;
+  }, () => current);
+  assert.equal(peak, 8);
+  assert.equal(started, 8);
+  assert.deepEqual(Array.from(result.slice(0, 8)), [0, 1, 2, 3, 4, 5, 6, 7]);
+});
+
+test('file import counts nested accounts and preserves safe failure details without changing newer input', async () => {
+  const harness = createHarness();
+  harness.context.setRoute('sub2api', 'cpa');
+  const file = (name, data) => ({ name, size: data.length, arrayBuffer: async () => new TextEncoder().encode(data).buffer });
+  const tooMany = JSON.stringify({ accounts: Array.from({ length: 10001 }, () => ({ access_token: 'a' })) });
+  await harness.context.loadJsonFiles([file('large.json', tooMany), file('valid.json', '{"accounts":[{"credentials":{"access_token":"ok"}}]}')]);
+  assert.match(harness.getElement('importErrorList').textContent, /large.json.*10000/);
+  assert.equal(harness.getElement('importErrors').hidden, false);
+  assert.match(harness.getElement('inputText').value, /"ok"/);
+
+  let finishRead;
+  const importing = harness.context.loadJsonFiles([{ name: 'slow.json', size: 1, arrayBuffer: () => new Promise(resolve => { finishRead = resolve; }) }]);
+  harness.getElement('inputText').value = 'new-input';
+  harness.getElement('inputText').listeners.input();
+  finishRead(new TextEncoder().encode('{"access_token":"old"}').buffer);
+  await importing;
+  assert.equal(harness.getElement('inputText').value, 'new-input');
+});
+
+test('noopener null window handles are not reported as blocked popups', () => {
+  const harness = createHarness();
+  harness.context.window.open = () => null;
+  harness.getElement('sessionFetchBtn').click();
+  assert.doesNotMatch(harness.getElement('toast').textContent, /被浏览器拦截/);
 });
 
 test('JWT verification accepts a valid signature and blocks expired or unknown-key JWTs', async () => {
@@ -181,6 +354,61 @@ test('JWT verification accepts a valid signature and blocks expired or unknown-k
   assert.equal(harness.core.verificationBlocksExportV2(unknown), true);
 });
 
+test('xAI ES256 tokens require the at+jwt type and a valid signature', async () => {
+  const harness = createHarness();
+  const pair = await crypto.webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const key = await crypto.webcrypto.subtle.exportKey('jwk', pair.publicKey);
+  Object.assign(key, { kid: 'xai-test', alg: 'ES256', use: 'sig' });
+  harness.context.testXaiJwks = { keys: [key] };
+  vm.runInContext('tokenContractsV2.xai.jwks = testXaiJwks', harness.context);
+  const sign = async (typ, payload = {}) => {
+    const input = `${base64url({ alg: 'ES256', kid: 'xai-test', typ })}.${base64url({ iss: 'https://auth.x.ai', exp: Math.floor(Date.now() / 1000) + 300, ...payload })}`;
+    const signature = await crypto.webcrypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, pair.privateKey, Buffer.from(input));
+    return `${input}.${Buffer.from(signature).toString('base64url')}`;
+  };
+  const valid = await sign('at+jwt');
+  const verify = access_token => harness.core.verifyCanonicalV2({ provider: 'xai', access_token }, true);
+  assert.equal((await verify(valid)).status, 'verified');
+  assert.equal((await verify(await sign('JWT'))).reason, 'token_type_mismatch');
+  assert.equal((await verify(await sign('at+jwt', { nbf: Math.floor(Date.now() / 1000) + 300 }))).status, 'not_yet_valid');
+  const parts = valid.split('.');
+  parts[1] = base64url({ iss: 'https://auth.x.ai', email: 'tampered@example.com' });
+  assert.equal((await verify(parts.join('.'))).reason, 'signature_failed');
+});
+
+test('OAuth also blocks unknown-key JWTs when field completion is disabled', async () => {
+  const harness = createHarness();
+  harness.getElement('normalizeCheck').checked = false;
+  vm.runInContext("oauthState.verifier = 'V'.repeat(96); oauthState.nonce = '';", harness.context);
+  harness.getElement('oauthCode').value = 'mock-code';
+  harness.getElement('oauthCode').listeners.input();
+  harness.context.fetch = async () => new Response(JSON.stringify({
+    access_token: `${base64url({ alg: 'RS256', kid: 'absent' })}.${base64url({})}.c2ln`
+  }));
+  await harness.getElement('oauthExchangeBtn').listeners.click();
+  assert.equal(harness.core.getState().result, null);
+  assert.equal(harness.getElement('statusText').textContent, 'ERROR');
+  assert.match(harness.getElement('oauthOutput').textContent, /JWKS/);
+});
+
+test('structured OpenAI and xAI formats preserve their supported identity and credential fields on round trips', () => {
+  const { core, context } = createHarness();
+  for (const [provider, targets] of Object.entries({ openai: ['cpa', 'codex', 'codexmanager', 'codex2api', 'sub2api'], xai: ['grok', 'grok2api', 'sub2api'] })) {
+    const account = { provider, access_token: provider + '-access', refresh_token: provider + '-refresh',
+      id_token: provider + '-id', account_id: 'acct', user_id: 'user', issuer: provider === 'xai' ? 'https://auth.x.ai' : 'https://auth.openai.com' };
+    for (const target of targets) {
+      const output = core.renderTarget(account, target);
+      const [record] = context.SessionForgeCredentials.expandRecords(output, target);
+      const restored = core.canonicalize(record, target);
+      assert.equal(restored.provider, provider, target);
+      assert.equal(restored.access_token, account.access_token, target);
+      assert.equal(restored.refresh_token, account.refresh_token, target);
+      if (provider === 'openai') assert.equal(restored.account_id, account.account_id, target);
+      if (provider === 'xai') assert.equal(restored.user_id, account.user_id, target);
+    }
+  }
+});
+
 test('supported target renderers retain credentials for both providers', () => {
   const { core } = createHarness();
   const accounts = {
@@ -207,4 +435,106 @@ test('ZIP store round trips and raw inflate aborts once actual output exceeds it
 
   const compressed = zlib.deflateRawSync(Buffer.alloc(4096, 65));
   await assert.rejects(() => core.inflateRawV2(compressed, 128), /实际解压大小超过限制/);
+});
+
+test('navigation targets real sections and ChatGPT entry follows the source format', () => {
+  const harness = createHarness();
+  const visited = [];
+  for (const id of ['convertView', 'verificationBar', 'historyView', 'oauthView']) {
+    harness.getElement(id).scrollIntoView = () => visited.push(id);
+  }
+  for (const name of ['convert', 'validate', 'history', 'oauth']) harness.context.showView(name);
+  assert.deepEqual(visited, ['convertView', 'verificationBar', 'historyView', 'oauthView']);
+  assert.equal(harness.getElement('oauthView').open, true);
+  harness.context.setMode('grok');
+  assert.equal(harness.getElement('sessionFetchBtn').hidden, true);
+  assert.equal(harness.getElement('sourceFormat').textContent, 'Grok CLI');
+  harness.context.setMode('session');
+  assert.equal(harness.getElement('sessionFetchBtn').hidden, false);
+});
+
+test('OAuth steps unlock on callback and expose progress when the panel is collapsed', async () => {
+  let deliverCallback;
+  const harness = createHarness({ fetchImpl: async url => {
+    if (url.includes('/oauth-status')) return new Promise(resolve => { deliverCallback = resolve; });
+    return new Response('{}');
+  } });
+  assert.equal(harness.getElement('oauthOpenBtn').disabled, true);
+  assert.equal(harness.getElement('oauthExchangeBtn').disabled, true);
+  await harness.getElement('oauthUrlBtn').click();
+  assert.equal(harness.getElement('oauthStatus').textContent, '等待登录');
+  assert.equal(harness.getElement('oauthOpenBtn').disabled, false);
+  assert.equal(harness.getElement('oauthExchangeBtn').disabled, true);
+  harness.getElement('oauthView').open = false;
+  deliverCallback(new Response('{"code":"synthetic-callback"}'));
+  await new Promise(setImmediate);
+  assert.equal(harness.getElement('oauthView').open, true);
+  assert.equal(harness.getElement('oauthStatus').textContent, '已收到回调');
+  assert.equal(harness.getElement('oauthExchangeBtn').disabled, false);
+});
+
+test('restored OAuth progress is visible and expired states cannot be exchanged', async () => {
+  const savedOauth = { verifier: 'V'.repeat(96), state: 'S'.repeat(48), link: 'https://example.invalid/login' };
+  const harness = createHarness({ savedOauth, fetchImpl: async url => url.includes('/oauth-status')
+    ? new Response('{}', { status: 410 }) : new Response('{}') });
+  await new Promise(setImmediate);
+  assert.equal(harness.getElement('oauthStatus').textContent, '已过期');
+  assert.equal(harness.getElement('oauthOpenBtn').disabled, true);
+  assert.equal(harness.getElement('oauthExchangeBtn').disabled, true);
+  assert.equal(harness.context.sessionStorage.getItem('session-forge.oauth'), null);
+});
+
+test('changing inputs invalidates main and OAuth copy actions together', async () => {
+  const harness = createHarness();
+  vm.runInContext("oauthState.verifier = 'V'.repeat(96);", harness.context);
+  harness.getElement('oauthCode').value = 'code';
+  harness.getElement('oauthCode').listeners.input();
+  harness.context.fetch = async () => new Response('{"access_token":"synthetic-access"}');
+  await harness.getElement('oauthExchangeBtn').click();
+  assert.equal(harness.getElement('copyBtn').disabled, false);
+  assert.equal(harness.getElement('oauthCopyBtn').disabled, false);
+  harness.getElement('inputText').listeners.input();
+  assert.equal(harness.getElement('copyBtn').disabled, true);
+  assert.equal(harness.getElement('downloadBtn').disabled, true);
+  assert.equal(harness.getElement('oauthCopyBtn').disabled, true);
+  assert.match(harness.getElement('oauthOutput').textContent, /原 OAuth 配置已清除/);
+  assert.equal(harness.getElement('oauthStatus').textContent, '结果已清除');
+});
+
+test('export blocking controls reflect whether signature verification is enabled', () => {
+  const harness = createHarness();
+  harness.getElement('verifyCheck').checked = false;
+  harness.getElement('verifyCheck').listeners.change();
+  assert.equal(harness.getElement('rejectForgedCheck').disabled, true);
+  assert.equal(harness.getElement('rejectForgedCheck').checked, true);
+  harness.getElement('verifyCheck').checked = true;
+  harness.getElement('verifyCheck').listeners.change();
+  assert.equal(harness.getElement('rejectForgedCheck').disabled, false);
+});
+
+test('verification rows identify blocked and exported accounts and filters retain the full output', async () => {
+  const harness = createHarness();
+  vm.runInContext("verifyCanonicalV2 = async account => ({status: account.access_token === 'bad' ? 'forged' : 'verified', reason: 'signature_valid'});", harness.context);
+  harness.getElement('inputText').value = JSON.stringify([{ access_token: 'good', email: 'good@example.com' }, { access_token: 'bad', email: 'bad@example.com' }]);
+  await harness.context.runConversion();
+  assert.match(harness.getElement('verificationBar').innerHTML, /已拦截/);
+  assert.match(harness.getElement('verificationBar').innerHTML, /已导出/);
+  harness.getElement('verificationBar').listeners.change({ target: { id: 'verificationFilter', value: 'blocked' } });
+  assert.match(harness.getElement('verificationBar').innerHTML, /bad@example.com/);
+  assert.doesNotMatch(harness.getElement('verificationBar').innerHTML, /good@example.com/);
+  assert.equal(harness.core.getState().batchAccounts.length, 1);
+  assert.equal(harness.core.getState().batchAccounts[0].email, 'good@example.com');
+});
+
+test('large verification batches paginate without truncating exported accounts', async () => {
+  const harness = createHarness();
+  harness.getElement('inputText').value = JSON.stringify(Array.from({ length: 105 }, (_, i) => ({ access_token: 'token-' + i, email: 'account-' + i + '@example.com' })));
+  await harness.context.runConversion();
+  assert.equal(harness.core.getState().batchAccounts.length, 105);
+  assert.match(harness.getElement('verificationBar').innerHTML, /account-99@example.com/);
+  assert.doesNotMatch(harness.getElement('verificationBar').innerHTML, /account-100@example.com/);
+  harness.getElement('verificationBar').listeners.click({ target: { dataset: { verificationPage: '1' } } });
+  assert.match(harness.getElement('verificationBar').innerHTML, /account-104@example.com/);
+  assert.doesNotMatch(harness.getElement('verificationBar').innerHTML, /account-99@example.com/);
+  assert.equal(harness.core.getState().batchOutputs.length, 105);
 });

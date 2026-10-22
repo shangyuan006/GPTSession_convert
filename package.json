@@ -5,10 +5,11 @@
   "description": "Local credential conversion and OAuth helper",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check static/jwks.js && node --check static/app.js && node --check scripts/update-jwks.js",
+    "check": "node --check server.js && node --check static/jwks.js && node --check static/credentials.js && node --check static/app.js && node --check scripts/update-jwks.js && node --check scripts/browser-smoke.js",
     "check:jwks": "node scripts/update-jwks.js --check",
     "update:jwks": "node scripts/update-jwks.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:browser": "node scripts/browser-smoke.js"
   },
   "engines": {
     "node": ">=22"

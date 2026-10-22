@@ -8,10 +8,16 @@ const samples = {
   cockpit: '{\n  "provider": "openai",\n  "apiKey": "sk-cockpit-demo",\n  "baseURL": "https://api.openai.com/v1",\n  "defaultModel": "gpt-4o"\n}',
 };
 const state = { mode: 'session', result: null, history: [], batchOutputs: [], batchAccounts: [], verifications: [] };
+let resultGenerationV2 = 0;
+let oauthResultV2 = '';
+let verificationViewV2 = null;
+let verificationFilterV2 = 'all';
+let verificationPageV2 = 0;
+const VERIFICATION_PAGE_SIZE_V2 = 100;
 const MAX_INPUT_FILE_BYTES_V2 = 50 * 1024 * 1024;
 const MAX_SELECTED_BYTES_V2 = 100 * 1024 * 1024;
 const MAX_INPUT_FILES_V2 = 100;
-const MAX_IMPORTED_RECORDS_V2 = 10000;
+const MAX_IMPORTED_RECORDS_V2 = SessionForgeCredentials.maxRecords;
 const MAX_ZIP_ENTRY_BYTES_V2 = 20 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES_V2 = 50 * 1024 * 1024;
 const $ = id => document.getElementById(id);
@@ -40,21 +46,37 @@ function scalar(value, fallback = '') { return ['string', 'number', 'boolean'].i
 const formatNames = { session: 'OpenAI / Grok OAuth', cpa: 'CPA', sub2api: 'Sub2API', codexmanager: 'Codex-Manager', codex: 'Codex CLI', codex2api: 'Codex2API', grok: 'Grok CLI', grok2api: 'Grok2API', axonhub: 'AxonHub', router9: '9router', cockpit: 'Cockpit' };
 const formatProviders = { cpa: ['openai','xai'], sub2api: ['openai','xai'], codexmanager: ['openai'], codex: ['openai'], codex2api: ['openai'], grok: ['xai'], grok2api: ['xai'], axonhub: ['openai','xai'], router9: ['openai','xai'], cockpit: ['openai','xai'] };
 function invalidateResultV2({ status = 'IDLE', resetVerification = true } = {}) {
+  resultGenerationV2 += 1;
   state.result = null;
+  state.resultRoute = null;
   state.batchOutputs = [];
   state.batchAccounts = [];
   state.verifications = [];
+  $('copyBtn').disabled = true;
+  $('downloadBtn').disabled = true;
+  $('oauthCopyBtn').disabled = true;
+  $('oauthResultBtn').disabled = true;
+  if (oauthResultV2) {
+    oauthResultV2 = '';
+    setOauthStageV2('stale', '输入或选项已改变，原 OAuth 配置已清除。请重新转换或登录。');
+  }
   $('outputBox').innerHTML = '<div class="output-empty"><strong>等待转换</strong>结果会显示在这里</div>';
   $('lineCount').textContent = '—';
   $('byteCount').textContent = '—';
   $('statusText').textContent = status;
+  $('outputBox').setAttribute('aria-busy', String(status === 'VERIFY' || status === 'IMPORT'));
+  $('conversionError').hidden = true;
+  $('conversionError').textContent = '';
   if (resetVerification && typeof resetVerificationV2 === 'function') resetVerificationV2();
 }
 function storeResultStateV2(result, outputs = [], accounts = []) {
   state.result = result;
+  state.resultRoute = { source: state.source, target: state.target };
   state.batchOutputs = outputs;
   state.batchAccounts = accounts;
   state.verifications = [];
+  $('copyBtn').disabled = !result;
+  $('downloadBtn').disabled = !result;
 }
 function setRoute(source, target) {
   $('inputText').value = '';
@@ -62,15 +84,16 @@ function setRoute(source, target) {
   state.source = source;
   state.target = nextTarget;
   state.mode = source === 'sub2api' ? 'sub2cpa' : source;
-  $('sourceFormat').value = source;
+  $('sourceFormat').textContent = formatNames[source];
+  $('sessionFetchBtn').hidden = source !== 'session';
   $('inputTitle').textContent = source === 'session' ? '粘贴 OpenAI / Grok OAuth JSON / JSONL' : '粘贴 ' + formatNames[source] + ' 内容';
   $('inputMeta').textContent = source === 'session' ? 'INPUT / OAUTH JSON' : 'INPUT / ' + source.toUpperCase();
   $('outputTitle').textContent = formatNames[nextTarget] + ' 配置';
   invalidateResultV2();
 }
-function setMode(mode) { const presets = { session: ['session','cpa'], cpa: ['cpa','sub2api'], sub2cpa: ['sub2api','cpa'], codexmanager: ['codexmanager','cpa'], codex: ['codex','cpa'], codex2api: ['codex2api','cpa'], grok: ['grok','grok2api'], grok2api: ['grok2api','grok'], axonhub: ['axonhub','cpa'], router9: ['router9','cpa'], cockpit: ['cockpit','cpa'] }; const pair = presets[mode] || ['session','cpa']; document.querySelectorAll('.mode-tab').forEach(t => t.classList.toggle('active', t.dataset.mode === mode)); setRoute(pair[0], pair[1]); }
-function addHistory(text) { state.history.unshift({ source: state.source, target: state.target, bytes: new Blob([text]).size, time: new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) }); state.history = state.history.slice(0,4); $('historyList').innerHTML = state.history.map((h,i) => `<div class="history-row"><div class="history-main"><div class="file-icon">JS</div><div><div class="history-name">转换结果 ${String(state.history.length-i).padStart(2,'0')}.json</div><div class="history-detail">${h.bytes} bytes · 本地生成</div></div></div><div class="history-mode">${formatNames[h.source]} → ${formatNames[h.target]}</div><div class="history-time">今天 ${h.time}</div><div class="status">DONE</div></div>`).join(''); }
-function jwtPayload(token) { try { const part = String(token || '').split('.')[1]; if (!part) return {}; const padded = part.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(part.length/4)*4,'='); return JSON.parse(atob(padded)); } catch (_) { return {}; } }
+function setMode(mode) { const presets = { session: ['session','cpa'], cpa: ['cpa','sub2api'], sub2cpa: ['sub2api','cpa'], codexmanager: ['codexmanager','cpa'], codex: ['codex','cpa'], codex2api: ['codex2api','cpa'], grok: ['grok','grok2api'], grok2api: ['grok2api','grok'], axonhub: ['axonhub','cpa'], router9: ['router9','cpa'], cockpit: ['cockpit','cpa'] }; const pair = presets[mode] || ['session','cpa']; document.querySelectorAll('.mode-tab').forEach(t => { const selected = t.dataset.mode === mode; t.classList.toggle('active', selected); t.setAttribute('aria-selected', String(selected)); t.tabIndex = selected ? 0 : -1; }); setRoute(pair[0], pair[1]); }
+function addHistory(text, route) { state.history.unshift({ ...route, bytes: new Blob([text]).size, time: new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}) }); state.history = state.history.slice(0,4); $('historyList').innerHTML = state.history.map((h,i) => `<div class="history-row"><div class="history-main"><div class="file-icon">JS</div><div><div class="history-name">转换结果 ${String(state.history.length-i).padStart(2,'0')}.json</div><div class="history-detail">${h.bytes} bytes · 本地生成</div></div></div><div class="history-mode">${formatNames[h.source]} → ${formatNames[h.target]}</div><div class="history-time">今天 ${h.time}</div><div class="status">DONE</div></div>`).join(''); }
+function jwtPayload(token) { try { const part = String(token || '').split('.')[1]; if (!part) return {}; const payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(base64urlBytesV2(part))); return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}; } catch (_) { return {}; } }
 function parseInput(raw) {
   const text = String(raw || '').trim();
   if (!text) throw new Error('请输入内容后再转换');
@@ -123,20 +146,76 @@ $('sampleBtn').addEventListener('click', () => { $('inputText').value = samples[
 $('clearBtn').addEventListener('click', () => { $('inputText').value = ''; invalidateResultV2(); refreshTargetFromInputV2(); showToast('输入已清空'); });
 $('copyBtn').addEventListener('click', () => { if (!state.result) return showToast('暂无可复制的结果'); copyWithToast(state.result, '已复制到剪贴板'); });
 $('clearHistoryBtn').addEventListener('click', () => { state.history = []; $('historyList').innerHTML = '<div class="history-row"><div class="history-main"><div class="file-icon">JS</div><div><div class="history-name">等待第一次转换</div><div class="history-detail">本地记录会出现在这里</div></div></div><div class="history-mode">—</div><div class="history-time">—</div><div class="status">READY</div></div>'; showToast('记录已清除'); });
-document.querySelectorAll('.mode-tab').forEach(t => t.addEventListener('click', () => setMode(t.dataset.mode)));
-document.querySelectorAll('[data-nav]').forEach(n => n.addEventListener('click', () => { document.querySelectorAll('[data-nav]').forEach(x => x.classList.remove('active')); n.classList.add('active'); const nav = n.dataset.nav; showView(nav === 'oauth' ? 'oauth' : 'convert'); if (nav === 'history') $('historyList').scrollIntoView({behavior:'smooth'}); else if (nav === 'validate') showToast('校验功能已集成在转换流程中'); }));
+const modeTabsV2 = Array.from(document.querySelectorAll('.mode-tab'));
+document.querySelector('.mode-tabs').setAttribute('aria-label', '源格式');
+$('inputText').setAttribute('aria-label', '待转换的凭据');
+$('statusText').setAttribute('role', 'status');
+modeTabsV2.forEach((tab, index) => {
+  tab.setAttribute('role', 'tab');
+  tab.setAttribute('id', 'mode-' + tab.dataset.mode);
+  tab.setAttribute('aria-controls', 'convertView');
+  tab.setAttribute('aria-selected', String(index === 0));
+  tab.tabIndex = index === 0 ? 0 : -1;
+  tab.addEventListener('click', () => {
+    setMode(tab.dataset.mode);
+    $('convertView').setAttribute('aria-labelledby', 'mode-' + tab.dataset.mode);
+  });
+  tab.addEventListener('keydown', event => {
+    let next;
+    if (event.key === 'ArrowRight') next = (index + 1) % modeTabsV2.length;
+    else if (event.key === 'ArrowLeft') next = (index + modeTabsV2.length - 1) % modeTabsV2.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = modeTabsV2.length - 1;
+    else return;
+    event.preventDefault();
+    modeTabsV2[next].focus();
+    modeTabsV2[next].click();
+  });
+});
+document.querySelectorAll('[data-nav]').forEach(n => n.addEventListener('click', () => showView(n.dataset.nav)));
 $('themeBtn').addEventListener('click', () => { document.body.classList.toggle('dark'); showToast('显示模式已切换'); });
-function showView(view) { $('convertView').hidden = false; $('oauthView').hidden = false; document.querySelector('.mode-tabs').hidden = false; (view === 'oauth' ? $('oauthView') : $('convertView')).scrollIntoView({behavior:'smooth', block:'start'}); }
+function showView(view) {
+  const targets = { convert: 'convertView', validate: 'verificationBar', history: 'historyView', oauth: 'oauthView' };
+  const target = $(targets[view] || targets.convert);
+  document.querySelectorAll('[data-nav]').forEach(button => {
+    const active = button.dataset.nav === view;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-current', active ? 'location' : 'false');
+  });
+  if (view === 'oauth') target.open = true;
+  const reducedMotion = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  target.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
+  target.focus?.({ preventScroll: true });
+}
 const oauthServer = location.protocol === 'file:' ? 'http://localhost:1455' : location.origin;
 const oauthConfig = { clientId: 'app_EMoamEEZ73f0CkXaXp7hrann', redirectUri: 'http://localhost:1455/auth/callback', scope: 'openid profile email offline_access', authorizationUrl: 'https://auth.openai.com/oauth/authorize', stateTtlMs: 600000 };
-const oauthState = { verifier: '', challenge: '', state: '', nonce: '', link: '', pollTimer: null, pollGeneration: 0 };
+const oauthState = { verifier: '', challenge: '', state: '', nonce: '', link: '', stage: 'idle', pollTimer: null, pollGeneration: 0 };
+function syncOauthButtonsV2() {
+  const busy = oauthState.stage === 'generating' || oauthState.stage === 'exchanging';
+  $('oauthUrlBtn').disabled = busy;
+  $('oauthOpenBtn').disabled = busy || !oauthState.link;
+  $('oauthExchangeBtn').disabled = busy || !oauthState.verifier || !$('oauthCode').value.trim();
+  $('oauthCopyBtn').disabled = !oauthResultV2 || state.result !== oauthResultV2;
+  $('oauthResultBtn').disabled = $('oauthCopyBtn').disabled;
+}
+function setOauthStageV2(stage, message, expand = false) {
+  const labels = { idle: '未开始', generating: '生成链接中', waiting: '等待登录', callback: '已收到回调', exchanging: '正在兑换', complete: '已完成', stale: '结果已清除', error: '需要重试', expired: '已过期' };
+  oauthState.stage = stage;
+  $('oauthStatus').textContent = labels[stage] || stage;
+  if (message) $('oauthOutput').textContent = message;
+  if (expand) $('oauthView').open = true;
+  syncOauthButtonsV2();
+}
 const oauthConfigReady = (async () => {
   try {
     const response = await fetch(`${oauthServer}/oauth-config`);
-    if (!response.ok) return oauthConfig;
+    if (!response.ok) throw new Error('service_unavailable');
     const config = await response.json();
     if (config && typeof config === 'object') Object.assign(oauthConfig, config);
-  } catch (_) {}
+    $('oauthEnvironment').textContent = '本地 OAuth 服务已连接。登录和凭据兑换会连接 OpenAI；格式转换仍在浏览器内完成。';
+  } catch (_) {
+    $('oauthEnvironment').textContent = `格式转换可离线使用。OAuth 需先启动本地服务（${oauthServer}），再连接 OpenAI 完成登录。`;
+  }
   return oauthConfig;
 })();
 function randomString(length = 64) {
@@ -179,6 +258,15 @@ function stopCallbackPolling() {
   oauthState.pollTimer = null;
   oauthState.pollGeneration += 1;
 }
+function expireOauthV2(message) {
+  stopCallbackPolling();
+  clearPersistedOauth();
+  oauthState.verifier = '';
+  oauthState.link = '';
+  $('oauthLink').value = '';
+  $('oauthCode').value = '';
+  setOauthStageV2('expired', message);
+}
 async function registerOauthState() {
   const response = await fetch(`${oauthServer}/oauth-state`, {
     method: 'POST',
@@ -195,32 +283,28 @@ function startCallbackPolling() {
   const poll = async () => {
     if (!oauthState.state || generation !== oauthState.pollGeneration) return;
     if (Date.now() >= deadline) {
-      stopCallbackPolling();
-      clearPersistedOauth();
-      $('oauthOutput').textContent = 'OAuth 登录已超时，请重新生成登录链接。';
-      return showToast('OAuth 登录已超时');
+      return expireOauthV2('OAuth 登录已超时，请重新生成登录链接。');
     }
     try {
       const response = await fetch(`${oauthServer}/oauth-status?state=${encodeURIComponent(oauthState.state)}`);
       const data = await response.json().catch(() => ({}));
+      if (generation !== oauthState.pollGeneration) return;
       if (response.status === 404 || response.status === 410) {
-        stopCallbackPolling();
-        clearPersistedOauth();
-        $('oauthOutput').textContent = 'OAuth 状态已过期，请重新生成登录链接。';
-        return showToast('OAuth 状态已过期');
+        return expireOauthV2('OAuth 状态已过期，请重新生成登录链接。');
       }
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
       if (data.error) {
         stopCallbackPolling();
         clearPersistedOauth();
-        $('oauthOutput').textContent = JSON.stringify({ error: data.error }, null, 2);
-        return showToast('OAuth 授权失败');
+        oauthState.verifier = '';
+        oauthState.link = '';
+        $('oauthLink').value = '';
+        return setOauthStageV2('error', 'OAuth 授权失败：' + data.error, true);
       }
       if (data.code) {
         $('oauthCode').value = data.code;
         stopCallbackPolling();
-        showToast('已自动收到 OAuth 回调');
-        $('oauthOutput').textContent = '回调已收到，点击“生成（含 refresh_token）”继续。';
+        setOauthStageV2('callback', '回调已收到，请继续第 3 步“获取并转换”。', true);
         return;
       }
     } catch (_) {}
@@ -230,7 +314,12 @@ function startCallbackPolling() {
 }
 $('oauthUrlBtn').addEventListener('click', async () => {
   const button = $('oauthUrlBtn');
-  button.disabled = true;
+  if (button.disabled) return;
+  stopCallbackPolling();
+  $('oauthCode').value = '';
+  oauthState.link = '';
+  $('oauthLink').value = '';
+  setOauthStageV2('generating', '正在生成本次登录链接…', true);
   try {
     await oauthConfigReady;
     oauthState.verifier = randomString(96);
@@ -243,26 +332,34 @@ $('oauthUrlBtn').addEventListener('click', async () => {
     await registerOauthState();
     $('oauthLink').value = oauthState.link;
     persistOauth();
+    setOauthStageV2('waiting', '链接已生成。请打开登录页，完成登录后回调会自动填入。');
     startCallbackPolling();
-    showToast('OAuth 登录链接已生成');
   } catch (error) {
+    clearPersistedOauth();
     oauthState.link = '';
+    oauthState.verifier = '';
     $('oauthLink').value = '';
-    $('oauthOutput').textContent = JSON.stringify({ error: error.message, hint: `请确认 ${oauthServer} 正在运行` }, null, 2);
-    showToast('OAuth 登录链接生成失败');
+    setOauthStageV2('error', `链接生成失败：${error.message}。请确认 ${oauthServer} 正在运行。`);
   } finally {
-    button.disabled = false;
+    syncOauthButtonsV2();
   }
 });
-$('oauthOpenBtn').addEventListener('click', () => { if (!oauthState.link) return showToast('请先生成 OAuth 登录链接'); const popup = window.open(oauthState.link, '_blank', 'noopener,noreferrer'); if (!popup) showToast('登录页被浏览器拦截，请复制链接打开'); else showToast('登录页已打开'); });
+$('oauthOpenBtn').addEventListener('click', () => { if (!oauthState.link) return showToast('请先生成 OAuth 登录链接'); window.open(oauthState.link, '_blank', 'noopener,noreferrer'); showToast('已请求打开登录页；若未出现，请复制上方链接打开'); });
 $('oauthExchangeBtn').addEventListener('click', async () => {
   const button = $('oauthExchangeBtn');
+  if (button.disabled) return;
   button.disabled = true;
+  let generation = resultGenerationV2;
   try {
     const code = extractOauthCode($('oauthCode').value);
     if (!code) throw new Error('请先完成登录或粘贴回调 URL');
     if (!oauthState.verifier) throw new Error('请先生成本次 OAuth 登录链接');
-    $('oauthOutput').textContent = '正在兑换 token…';
+    stopCallbackPolling();
+    invalidateResultV2({ status: 'VERIFY' });
+    generation = resultGenerationV2;
+    const isCurrent = () => generation === resultGenerationV2;
+    const options = conversionOptionsV2('session');
+    setOauthStageV2('exchanging', '正在兑换并验证凭据…');
     const response = await fetch(`${oauthServer}/exchange`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -271,33 +368,42 @@ $('oauthExchangeBtn').addEventListener('click', async () => {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error_description || data.error || data.message || `HTTP ${response.status}`);
     if (data.id_token && oauthState.nonce && jwtPayload(data.id_token).nonce !== oauthState.nonce) throw new Error('OAuth nonce 校验失败');
-    const account = canonicalize(data, 'session');
-    if (!hasCredentialV2(account)) throw new Error('OAuth 响应缺少可用凭据字段');
-    const formatted = renderTarget(account, state.target);
-    const result = JSON.stringify(formatted, null, 2);
-    $('oauthOutput').textContent = result;
-    storeResultStateV2(result, [formatted], [account]);
     clearPersistedOauth();
     stopCallbackPolling();
     oauthState.verifier = '';
     oauthState.challenge = '';
     oauthState.state = '';
     oauthState.nonce = '';
-    showToast(data.refresh_token ? `已生成含 refresh_token 的 ${formatNames[state.target]} 配置` : '兑换成功，但结果不含 refresh_token');
+    oauthState.link = '';
+    $('oauthLink').value = '';
+    $('oauthCode').value = '';
+    if (!isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
+    const prepared = await prepareConversionV2(data, options, isCurrent);
+    if (!prepared || !isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
+    commitConversionV2(prepared);
+    oauthResultV2 = state.result;
+    setOauthStageV2('complete', data.refresh_token
+      ? `已生成含 refresh_token 的 ${formatNames[options.target]} 配置。完整结果已显示在上方，可查看、复制或下载。`
+      : '配置已生成，但服务未返回 refresh_token。请检查上方结果。');
   } catch (error) {
-    $('oauthOutput').textContent = JSON.stringify({ error: error.message, hint: `请确认 ${oauthServer} 正在运行并重试` }, null, 2);
-    showToast('OAuth 兑换失败');
+    if (generation === resultGenerationV2) showConversionErrorV2(error);
+    setOauthStageV2('error', `OAuth 获取失败：${error.message}。请检查登录状态或重新生成链接。`, true);
   } finally {
-    button.disabled = false;
+    syncOauthButtonsV2();
   }
 });
-$('oauthCopyBtn').addEventListener('click', () => { const value = $('oauthOutput').textContent.trim(); if (!value) return showToast('暂无可复制结果'); copyWithToast(value, 'OAuth 结果已复制'); });
+$('oauthCode').addEventListener('input', syncOauthButtonsV2);
+$('oauthCopyBtn').addEventListener('click', () => {
+  if (oauthResultV2 && state.result === oauthResultV2) copyWithToast(oauthResultV2, 'OAuth 配置已复制');
+});
+$('oauthResultBtn').addEventListener('click', () => { if (oauthResultV2 && state.result === oauthResultV2) showView('convert'); });
 $('fileBtn').addEventListener('click', () => $('fileInput').click());
 $('folderBtn').addEventListener('click', () => $('folderInput').click());
 $('fileInput').addEventListener('change', e => loadJsonFiles(e.target.files));
 $('folderInput').addEventListener('change', e => loadJsonFiles(e.target.files));
 const dz = $('dropZone'); dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); }); dz.addEventListener('dragleave', () => dz.classList.remove('drag')); dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); loadJsonFiles(e.dataTransfer.files); });
-try { const saved = JSON.parse(sessionStorage.getItem('session-forge.oauth') || 'null'); if (saved) { Object.assign(oauthState, saved); $('oauthLink').value = oauthState.link || ''; if (oauthState.state) startCallbackPolling(); } } catch (_) {}
+try { const saved = JSON.parse(sessionStorage.getItem('session-forge.oauth') || 'null'); if (saved) { Object.assign(oauthState, saved); $('oauthLink').value = oauthState.link || ''; if (oauthState.state) { setOauthStageV2('waiting', '已恢复上次登录，正在等待回调。'); startCallbackPolling(); } } } catch (_) {}
+syncOauthButtonsV2();
 
 const jwksSnapshotV2 = globalThis.SESSION_FORGE_JWKS;
 if (!jwksSnapshotV2) throw new Error('JWKS snapshot failed to load');
@@ -307,7 +413,6 @@ const tokenContractsV2 = {
   openai: { issuer: 'https://auth.openai.com', algorithm: 'RS256', audience: 'https://api.openai.com/v1', jwks: jwksSnapshotsV2.openai },
   xai: { issuer: 'https://auth.x.ai', algorithm: 'ES256', tokenType: 'at+jwt', jwks: jwksSnapshotsV2.xai }
 };
-const credentialFieldsV2 = ['access_token', 'refresh_token', 'session_token', 'id_token'];
 const verificationLabelsV2 = {
   signature_valid: '签名有效',
   malformed_jwt: 'JWT 结构错误',
@@ -406,86 +511,16 @@ async function verifyCanonicalV2(account, enabled) {
   return verificationResultV2('verified', 'signature_valid', { algorithm, kid, expiresAt: Number.isFinite(expiresAt) ? expiresAt : undefined });
 }
 
-function hasCredentialV2(value) {
-  return credentialFieldsV2.some(field => Boolean(value && value[field]));
-}
+const {
+  hasCredential: hasCredentialV2,
+  hasDirectCredential: hasDirectCredentialV2,
+  looksLikeGrokMap: looksLikeGrokMapV2,
+  expandRecords: expandRecordsV2,
+  dedupe: dedupeCanonicalV2,
+  mapConcurrent: mapConcurrentV2
+} = SessionForgeCredentials;
 
-function accountsCompatibleV2(left, right) {
-  if (left.provider !== right.provider) return false;
-  let shared = false;
-  for (const field of credentialFieldsV2) {
-    const a = left[field];
-    const b = right[field];
-    if (!a || !b) continue;
-    if (a !== b) return false;
-    shared = true;
-  }
-  return shared;
-}
-
-function mergeMissingV2(target, source) {
-  Object.entries(source).forEach(([key, value]) => {
-    if ((target[key] === undefined || target[key] === null || target[key] === '') && value !== undefined && value !== null && value !== '') target[key] = value;
-  });
-  return target;
-}
-
-function dedupeCanonicalV2(accounts) {
-  const unique = [];
-  let merged = 0;
-  for (const account of accounts) {
-    const match = hasCredentialV2(account) ? unique.find(existing => accountsCompatibleV2(existing, account)) : null;
-    if (match) {
-      mergeMissingV2(match, account);
-      merged += 1;
-    } else {
-      unique.push(Object.assign({}, account));
-    }
-  }
-  return { accounts: unique, merged };
-}
-
-function hasDirectCredentialV2(value) {
-  return Boolean(first(value || {}, ['access_token','accessToken','token','api_key','apiKey','key','refresh_token','refreshToken','session_token','sessionToken','id_token','idToken']));
-}
-
-function looksLikeGrokMapV2(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  return Object.values(value).some(entry => {
-    if (!entry || typeof entry !== 'object') return false;
-    const issuer = String(first(entry, ['oidc_issuer','issuer','token_endpoint']));
-    return first(entry, ['key','access_token','accessToken']) && (
-      first(entry, ['auth_mode','principal_id','user_id']) ||
-      issuer.includes('auth.x.ai')
-    );
-  });
-}
-
-function expandRecordsV2(value, source) {
-  const items = Array.isArray(value) ? value : [value];
-  const records = [];
-  for (const item of items) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
-      records.push(item);
-      continue;
-    }
-    if (source === 'sub2api' && Array.isArray(item.accounts)) {
-      records.push(...item.accounts);
-      continue;
-    }
-    if ((source === 'grok' || source === 'grok2api' || looksLikeGrokMapV2(item)) && !hasDirectCredentialV2(item)) {
-      const entries = Object.values(item).filter(entry => entry && typeof entry === 'object');
-      if (entries.length) {
-        records.push(...entries);
-        continue;
-      }
-    }
-    records.push(item);
-  }
-  return records;
-}
-
-function canonicalize(value, source) {
+function canonicalize(value, source, { deriveFields = true } = {}) {
   let p = value && typeof value === 'object' ? value : { token: String(value || '') };
   if (source === 'sub2api') {
     const c = p.credentials || {};
@@ -498,16 +533,17 @@ function canonicalize(value, source) {
   } else if (source === 'router9') {
     p = Object.assign({}, p, p.providerSpecificData || {});
   } else if ((source === 'grok' || source === 'grok2api' || looksLikeGrokMapV2(p)) && !hasDirectCredentialV2(p)) {
-    const entry = Object.values(p).find(item => item && typeof item === 'object');
+    const entry = expandRecordsV2(p, source)[0];
     if (entry) p = entry;
   }
   const access = first(p, ['access_token','accessToken','token','api_key','apiKey','key']);
-  const claims = jwtPayload(access);
+  const tokenClaims = jwtPayload(access);
+  const claims = deriveFields ? tokenClaims : {};
   const auth = claims['https://api.openai.com/auth'] || {};
   const profile = claims['https://api.openai.com/profile'] || {};
   const declared = String(first(p, ['type','platform','provider'], '')).toLowerCase();
   const issuer = first(p, ['issuer','oidc_issuer','iss']) || claims.iss;
-  const providerLocation = [issuer, first(p, ['token_endpoint','tokenEndpoint']), first(p, ['base_url','baseURL','endpoint'])]
+  const providerLocation = [issuer, tokenClaims.iss, first(p, ['token_endpoint','tokenEndpoint']), first(p, ['base_url','baseURL','endpoint'])]
     .map(value => String(value || '').toLowerCase())
     .join(' ');
   const xai = source === 'grok' || source === 'grok2api' || declared === 'xai' || declared === 'grok' || providerLocation.includes('x.ai');
@@ -573,7 +609,16 @@ function mergeOutputsV2(outputs, target) {
   if (outputs.length === 1) return outputs[0];
   if (target === 'sub2api') return Object.assign({}, outputs[0], { accounts: outputs.flatMap(item => item.accounts || []) });
   if (target === 'codex2api') return outputs.flatMap(item => Array.isArray(item) ? item : [item]);
-  if (target === 'grok' || target === 'grok2api') return Object.assign({}, ...outputs);
+  if (target === 'grok' || target === 'grok2api') {
+    const merged = {};
+    for (const output of outputs) {
+      for (const [key, value] of Object.entries(output)) {
+        if (Object.hasOwn(merged, key)) throw new Error('Grok 账号字典键重复，无法合并为单个 JSON；请将冲突账号分批转换');
+        Object.defineProperty(merged, key, { value, enumerable: true, configurable: true, writable: true });
+      }
+    }
+    return merged;
+  }
   return outputs;
 }
 
@@ -588,12 +633,23 @@ function escapeHtmlV2(value) {
 }
 
 function renderVerificationV2(counts, meta) {
+  verificationViewV2 = { counts, meta };
   const badges = ['verified','forged','expired','not_yet_valid','unverifiable','unchecked']
     .filter(status => counts[status])
     .map(status => '<span class="verification-badge ' + status + '">' + status.toUpperCase() + ' ' + counts[status] + '</span>')
     .join('');
   const detail = meta.total + ' 条输入 · 合并重复 ' + meta.merged + ' · 拦截 ' + meta.blocked;
-  const rows = (meta.accounts || []).map(entry => {
+  const conflictNote = meta.conflicts ? ' · ' + meta.conflicts + ' 个字段冲突（保留首条值）' : '';
+  const accounts = (meta.accounts || []).filter(entry => {
+    if (verificationFilterV2 === 'blocked') return entry.blocked;
+    if (verificationFilterV2 === 'exported') return meta.exported && !entry.blocked;
+    if (verificationFilterV2 === 'pending') return !meta.exported && !entry.blocked;
+    if (verificationFilterV2 !== 'all') return entry.verification?.status === verificationFilterV2;
+    return true;
+  });
+  const pageCount = Math.max(1, Math.ceil(accounts.length / VERIFICATION_PAGE_SIZE_V2));
+  verificationPageV2 = Math.min(verificationPageV2, pageCount - 1);
+  const rows = accounts.slice(verificationPageV2 * VERIFICATION_PAGE_SIZE_V2, (verificationPageV2 + 1) * VERIFICATION_PAGE_SIZE_V2).map(entry => {
     const account = entry.account || {};
     const verification = entry.verification || { status: 'unchecked', reason: 'user_disabled' };
     const status = ['verified','forged','expired','not_yet_valid','unverifiable','unchecked'].includes(verification.status) ? verification.status : 'unchecked';
@@ -603,20 +659,25 @@ function renderVerificationV2(counts, meta) {
     const plan = account.plan_type || '未提供套餐';
     const expiry = account.expired || '未提供过期时间';
     const reason = verificationLabelsV2[verification.reason] || verification.reason || '';
+    const exportLabel = entry.blocked ? '已拦截' : meta.exported ? '已导出' : '未导出';
     return '<div class="verification-row">' +
       '<div class="verification-cell"><div class="verification-identity" title="' + escapeHtmlV2(email) + '">' + escapeHtmlV2(email) + '</div><div class="verification-id" title="' + escapeHtmlV2(identityId) + '">' + escapeHtmlV2(identityId) + '</div></div>' +
       '<div class="verification-cell"><div class="verification-platform">' + platform + '</div><div class="verification-plan">' + escapeHtmlV2(plan) + '</div></div>' +
       '<div class="verification-cell verification-expiry" title="' + escapeHtmlV2(expiry) + '">' + escapeHtmlV2(expiry) + '</div>' +
-      '<div class="verification-cell verification-status"><span class="verification-badge ' + status + '">' + status.toUpperCase() + '</span><span class="verification-reason" title="' + escapeHtmlV2(reason) + '">' + escapeHtmlV2(reason) + '</span></div>' +
+      '<div class="verification-cell verification-status"><div class="verification-result"><span class="verification-badge ' + status + '">' + status.toUpperCase() + '</span><span class="verification-reason" title="' + escapeHtmlV2(reason) + '">' + escapeHtmlV2(reason) + '</span></div><span class="verification-export' + (entry.blocked ? ' blocked' : '') + '">' + exportLabel + '</span></div>' +
     '</div>';
   }).join('');
   const accountTable = rows
     ? '<div class="verification-accounts"><div class="verification-row header"><span>Email / ID</span><span>平台 / 套餐</span><span>过期时间</span><span>验签状态</span></div>' + rows + '</div>'
-    : '<div class="verification-accounts"><div class="verification-empty">转换后将在这里显示账号身份与验签状态</div></div>';
-  $('verificationBar').innerHTML = '<div class="verification-head"><div class="verification-summary"><strong>离线验签</strong>' + (badges || '<span class="verification-badge">无记录</span>') + '<span>' + detail + '</span></div><div class="verification-source">JWKS SNAPSHOT<br>' + escapeHtmlV2(JWKS_SNAPSHOT_DATE_V2) + '</div></div>' + accountTable;
+    : '<div class="verification-accounts"><div class="verification-empty">当前筛选下没有账号</div></div>';
+  const filterOptions = { all: '全部账号', blocked: '已拦截', exported: '已导出', pending: '未导出', verified: '验签通过', unverifiable: '无法验签' };
+  const filter = '<label class="verification-filter">显示<select class="compact-select" id="verificationFilter">' + Object.entries(filterOptions).map(([value, label]) => '<option value="' + value + '"' + (verificationFilterV2 === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select></label>';
+  const tools = '<div class="verification-tools">' + filter + '<span>' + (meta.exported ? '验签完成 · 配置已生成' : '验签完成 · 未导出配置') + ' · 当前筛选 ' + accounts.length + ' 个账号</span></div>';
+  const pagination = pageCount > 1 ? '<div class="verification-pagination"><span>第 ' + (verificationPageV2 + 1) + ' / ' + pageCount + ' 页，每页最多 ' + VERIFICATION_PAGE_SIZE_V2 + ' 条</span><button class="secondary" data-verification-page="-1"' + (verificationPageV2 === 0 ? ' disabled' : '') + '>上一页</button><button class="secondary" data-verification-page="1"' + (verificationPageV2 === pageCount - 1 ? ' disabled' : '') + '>下一页</button></div>' : '';
+  $('verificationBar').innerHTML = '<div class="verification-head"><div class="verification-summary"><strong>离线验签</strong>' + (badges || '<span class="verification-badge">无记录</span>') + '<span>' + detail + conflictNote + '</span></div><div class="verification-source">JWKS SNAPSHOT<br>' + escapeHtmlV2(JWKS_SNAPSHOT_DATE_V2) + '</div></div>' + tools + accountTable + pagination;
 }
 
-function renderResultV2(result) {
+function renderResultV2(result, route) {
   const pretty = $('prettyCheck').checked;
   const value = result === undefined ? null : result;
   const output = pretty ? JSON.stringify(value, null, 2) : JSON.stringify(value);
@@ -624,66 +685,100 @@ function renderResultV2(result) {
   $('lineCount').textContent = output.split('\n').length;
   $('byteCount').textContent = new Blob([output]).size;
   $('statusText').textContent = 'DONE';
+  $('outputBox').setAttribute('aria-busy', 'false');
   state.result = output;
-  addHistory(output);
+  $('copyBtn').disabled = false;
+  $('downloadBtn').disabled = false;
+  state.resultRoute = route;
+  addHistory(output, route);
+}
+
+function conversionOptionsV2(source = state.source) {
+  return { source, target: state.target, deriveFields: $('normalizeCheck').checked,
+    verify: $('verifyCheck').checked, rejectInvalid: $('verifyCheck').checked && $('rejectForgedCheck').checked };
+}
+
+async function prepareConversionV2(parsed, options, isCurrent) {
+    const records = expandRecordsV2(parsed, options.source);
+    if (!records.length) throw new Error('没有找到可转换的账号记录');
+    const canonical = records.map(item => canonicalize(item, options.source, options));
+    const missingCredential = canonical.findIndex(account => !hasCredentialV2(account));
+    if (missingCredential >= 0) throw new Error('第 ' + (missingCredential + 1) + ' 条记录缺少可用凭据字段');
+    const deduped = dedupeCanonicalV2(canonical);
+    const verifications = await mapConcurrentV2(deduped.accounts, account => verifyCanonicalV2(account, options.verify), isCurrent);
+    if (!isCurrent()) return null;
+    const counts = { verified: 0, forged: 0, expired: 0, not_yet_valid: 0, unverifiable: 0, unchecked: 0 };
+    verifications.forEach(item => { counts[item.status] = (counts[item.status] || 0) + 1; });
+    const accepted = deduped.accounts.filter((account, index) => !options.rejectInvalid || !verificationBlocksExportV2(verifications[index]));
+    const blocked = deduped.accounts.length - accepted.length;
+    const meta = {
+      total: records.length, merged: deduped.merged, conflicts: deduped.conflicts, blocked,
+      accounts: deduped.accounts.map((account, index) => ({
+        account, verification: verifications[index],
+        blocked: options.rejectInvalid && verificationBlocksExportV2(verifications[index])
+      }))
+    };
+    try {
+      if (!accepted.length) {
+        const staleSnapshot = verifications.some(item => item.reason === 'unknown_kid');
+        throw new Error(staleSnapshot ? 'JWKS 快照缺少 Token 使用的密钥，请先更新快照' : '所有账号均未通过离线验签，已停止导出');
+      }
+      if (['grok','grok2api'].includes(options.target) && accepted.some(account => account.provider !== 'xai')) {
+        throw new Error('Grok CLI / Grok2API 目标只接受 xAI / Grok OAuth 账号');
+      }
+      if (['codexmanager','codex','codex2api'].includes(options.target) && accepted.some(account => account.provider !== 'openai')) {
+        throw new Error('当前目标格式只接受 OpenAI / ChatGPT 账号');
+      }
+      const outputs = accepted.map(account => renderTarget(account, options.target));
+      const result = mergeOutputsV2(outputs, options.target);
+      meta.exported = true;
+      return { outputs, accounts: accepted, verifications, counts, meta,
+        route: { source: options.source, target: options.target }, result };
+    } catch (error) {
+      renderVerificationV2(counts, meta);
+      throw error;
+    }
+}
+
+function commitConversionV2(prepared) {
+  state.batchAccounts = prepared.accounts;
+  state.batchOutputs = prepared.outputs;
+  state.verifications = prepared.verifications;
+  renderResultV2(prepared.result, prepared.route);
+  renderVerificationV2(prepared.counts, prepared.meta);
+}
+
+function showConversionErrorV2(error) {
+  invalidateResultV2({ status: 'ERROR', resetVerification: false });
+  const message = error.message || String(error);
+  $('conversionError').textContent = message;
+  $('conversionError').hidden = false;
+  clearTimeout(showToast.timer);
+  $('toast').classList.remove('show');
 }
 
 async function runConversion() {
   const button = $('convertBtn');
+  if (button.disabled) return;
   button.disabled = true;
-  invalidateResultV2({ status: 'VERIFY' });
+  let generation = resultGenerationV2;
+  const isCurrent = () => generation === resultGenerationV2;
   try {
-    const parsed = parseInput($('inputText').value);
-    if (!$('normalizeCheck').checked) {
-      state.batchOutputs = [parsed];
-      state.batchAccounts = [];
-      renderResultV2(parsed);
-      renderVerificationV2({ unchecked: 1 }, { total: 1, merged: 0, blocked: 0 });
-      showToast('转换完成，结果已生成');
-      return;
-    }
-    const records = expandRecordsV2(parsed, state.source);
-    if (!records.length) throw new Error('没有找到可转换的账号记录');
-    const canonical = records.map(item => canonicalize(item, state.source));
-    const missingCredential = canonical.findIndex(account => !hasCredentialV2(account));
-    if (missingCredential >= 0) throw new Error('第 ' + (missingCredential + 1) + ' 条记录缺少可用凭据字段');
-    const deduped = dedupeCanonicalV2(canonical);
-    const enabled = $('verifyCheck').checked;
-    const verifications = await Promise.all(deduped.accounts.map(account => verifyCanonicalV2(account, enabled)));
-    const counts = { verified: 0, forged: 0, expired: 0, not_yet_valid: 0, unverifiable: 0, unchecked: 0 };
-    verifications.forEach(item => { counts[item.status] = (counts[item.status] || 0) + 1; });
-    const rejectInvalid = enabled && $('rejectForgedCheck').checked;
-    const accepted = deduped.accounts.filter((account, index) => !rejectInvalid || !verificationBlocksExportV2(verifications[index]));
-    const blocked = deduped.accounts.length - accepted.length;
-    if (!accepted.length) {
-      const staleSnapshot = verifications.some(item => item.reason === 'unknown_kid');
-      throw new Error(staleSnapshot ? 'JWKS 快照缺少 Token 使用的密钥，请先更新快照' : '所有账号均未通过离线验签，已停止导出');
-    }
-    if (['grok','grok2api'].includes(state.target) && accepted.some(account => account.provider !== 'xai')) {
-      throw new Error('Grok CLI / Grok2API 目标只接受 xAI / Grok OAuth 账号');
-    }
-    if (['codexmanager','codex','codex2api'].includes(state.target) && accepted.some(account => account.provider !== 'openai')) {
-      throw new Error('当前目标格式只接受 OpenAI / ChatGPT 账号');
-    }
-    const outputs = accepted.map(account => renderTarget(account, state.target));
-    state.batchAccounts = accepted;
-    state.batchOutputs = outputs;
-    state.verifications = verifications;
-    renderResultV2(mergeOutputsV2(outputs, state.target));
-    renderVerificationV2(counts, {
-      total: records.length,
-      merged: deduped.merged,
-      blocked,
-      accounts: deduped.accounts.map((account, index) => ({
-        account,
-        verification: verifications[index],
-        blocked: rejectInvalid && verificationBlocksExportV2(verifications[index])
-      }))
-    });
-    showToast('转换完成：' + accepted.length + ' 个账号，合并 ' + deduped.merged + ' 个重复项' + (blocked ? '，拦截 ' + blocked + ' 个' : ''));
+    const text = $('inputText').value;
+    if (new Blob([text]).size > MAX_INPUT_FILE_BYTES_V2) throw new Error('输入内容超过 50 MB 限制');
+    clearTimeout(targetRefreshTimerV2);
+    refreshTargetFromInputV2();
+    invalidateResultV2({ status: 'VERIFY' });
+    // Refresh may change an incompatible target; capture the final route and generation together.
+    generation = resultGenerationV2;
+    const options = conversionOptionsV2();
+    const prepared = await prepareConversionV2(parseInput(text), options, isCurrent);
+    if (!prepared || !isCurrent()) return;
+    commitConversionV2(prepared);
+    showToast('转换完成：' + prepared.accounts.length + ' 个账号，合并 ' + prepared.meta.merged + ' 个重复项' +
+      (prepared.meta.blocked ? '，拦截 ' + prepared.meta.blocked + ' 个' : ''));
   } catch (error) {
-    invalidateResultV2({ status: 'ERROR', resetVerification: false });
-    showToast(error.message || String(error));
+    if (isCurrent()) showConversionErrorV2(error);
   } finally {
     button.disabled = false;
   }
@@ -859,7 +954,7 @@ function safeFilePartV2(value, fallback) {
 }
 
 function batchNameV2(account, index) {
-  return String(index + 1).padStart(3, '0') + '-' + safeFilePartV2(account && (account.email || account.account_id || account.user_id || account.name), 'account') + '-' + state.target + '.json';
+  return String(index + 1).padStart(3, '0') + '-' + safeFilePartV2(account && (account.email || account.account_id || account.user_id || account.name), 'account') + '-' + (state.resultRoute?.target || state.target) + '.json';
 }
 
 function outputLineV2(output) {
@@ -878,12 +973,14 @@ function downloadCurrent() {
   if (!state.result) return showToast('暂无可下载的结果');
   const mode = $('exportMode').value;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const route = state.resultRoute || { source: state.source, target: state.target };
+  const filename = 'session-' + route.source + '-to-' + route.target + '-' + stamp;
   if (mode === 'json') {
-    triggerDownloadV2(new Blob([state.result], { type: 'application/json' }), 'session-' + state.source + '-to-' + state.target + '-' + stamp + '.json');
+    triggerDownloadV2(new Blob([state.result], { type: 'application/json' }), filename + '.json');
   } else if (mode === 'jsonl') {
     const outputs = state.batchOutputs && state.batchOutputs.length ? state.batchOutputs : [JSON.parse(state.result)];
     const text = outputs.map(item => JSON.stringify(outputLineV2(item))).join('\n') + '\n';
-    triggerDownloadV2(new Blob([text], { type: 'application/x-ndjson' }), 'session-' + state.source + '-to-' + state.target + '-' + stamp + '.jsonl');
+    triggerDownloadV2(new Blob([text], { type: 'application/x-ndjson' }), filename + '.jsonl');
   } else {
     const outputs = state.batchOutputs && state.batchOutputs.length ? state.batchOutputs : [JSON.parse(state.result)];
     const accounts = state.batchAccounts || [];
@@ -891,7 +988,7 @@ function downloadCurrent() {
       name: batchNameV2(accounts[index], index),
       text: JSON.stringify(outputLineV2(item), null, 2)
     }));
-    triggerDownloadV2(new Blob([zipStoreV2(files)], { type: 'application/zip' }), 'session-' + state.source + '-to-' + state.target + '-' + stamp + '.zip');
+    triggerDownloadV2(new Blob([zipStoreV2(files)], { type: 'application/zip' }), filename + '.zip');
   }
   showToast(mode.toUpperCase() + ' 文件已开始下载');
 }
@@ -908,58 +1005,85 @@ async function loadJsonFiles(fileList) {
   if (selectedBytes > MAX_SELECTED_BYTES_V2) return showToast('所选文件总大小不能超过 100 MB');
   const records = [];
   const errors = [];
+  invalidateResultV2({ status: 'IMPORT' });
+  const generation = resultGenerationV2;
+  $('importErrors').hidden = true;
+  $('importErrorList').textContent = '';
   let archiveEntries = 0;
+  let accountCount = 0;
+  let unpackedBytes = 0;
+  const appendParsed = parsed => {
+    const nextRecords = expandRecordsV2(parsed, state.source, MAX_IMPORTED_RECORDS_V2 - accountCount);
+    // Keep container metadata in the input; counting expansion must not destroy source-specific parsing.
+    const values = Array.isArray(parsed) ? parsed : [parsed];
+    records.push(...values);
+    accountCount += nextRecords.length;
+  };
   for (const file of files) {
     try {
       if (file.size > MAX_INPUT_FILE_BYTES_V2) throw new Error('文件超过 50 MB');
       const buffer = new Uint8Array(await file.arrayBuffer());
+      if (generation !== resultGenerationV2) return;
       const isZip = /\.zip$/i.test(file.name) || (buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b && buffer[2] === 0x03 && buffer[3] === 0x04);
       if (isZip) {
         const entries = await unzipEntriesV2(buffer);
+        if (generation !== resultGenerationV2) return;
+        unpackedBytes += entries.reduce((sum, entry) => sum + entry.data.length, 0);
+        if (unpackedBytes > MAX_SELECTED_BYTES_V2) throw new Error('ZIP 与文件展开后总内容超过 100 MB 限制');
         archiveEntries += entries.length;
         for (const entry of entries) {
           try {
             const parsed = parseCredentialTextV2(new TextDecoder().decode(entry.data));
-            const nextRecords = Array.isArray(parsed) ? parsed : [parsed];
-            if (records.length + nextRecords.length > MAX_IMPORTED_RECORDS_V2) throw new Error('导入记录超过 ' + MAX_IMPORTED_RECORDS_V2 + ' 条限制');
-            records.push(...nextRecords);
-          } catch (_) {
-            errors.push(file.name + '::' + entry.name);
+            appendParsed(parsed);
+          } catch (error) {
+            errors.push(file.name + '::' + entry.name + '：' + importErrorMessageV2(error));
           }
         }
       } else {
+        unpackedBytes += buffer.length;
+        if (unpackedBytes > MAX_SELECTED_BYTES_V2) throw new Error('ZIP 与文件展开后总内容超过 100 MB 限制');
         const parsed = parseCredentialTextV2(new TextDecoder().decode(buffer));
-        const nextRecords = Array.isArray(parsed) ? parsed : [parsed];
-        if (records.length + nextRecords.length > MAX_IMPORTED_RECORDS_V2) throw new Error('导入记录超过 ' + MAX_IMPORTED_RECORDS_V2 + ' 条限制');
-        records.push(...nextRecords);
+        appendParsed(parsed);
       }
-    } catch (_) {
-      errors.push(file.name);
+    } catch (error) {
+      errors.push(file.name + '：' + importErrorMessageV2(error));
     }
   }
+  if (generation !== resultGenerationV2) return;
   if (records.length) {
     $('inputText').value = JSON.stringify(records.length === 1 ? records[0] : records, null, 2);
     invalidateResultV2();
     refreshTargetFromInputV2();
+  } else {
+    invalidateResultV2();
   }
+  $('importErrorList').textContent = errors.join('\n');
+  $('importErrors').hidden = !errors.length;
   const archiveText = archiveEntries ? '（ZIP 内 ' + archiveEntries + ' 个文件）' : '';
-  showToast('已载入 ' + records.length + ' 条记录' + archiveText + (errors.length ? '，' + errors.length + ' 个条目失败' : ''));
+  showToast('已载入 ' + accountCount + ' 条记录' + archiveText + (errors.length ? '，' + errors.length + ' 个条目失败，可展开查看原因' : ''));
   $('fileInput').value = '';
   $('folderInput').value = '';
+}
+
+function importErrorMessageV2(error) {
+  const message = error.message || '';
+  // Parser and browser errors may contain raw credential text. Show only known, safe diagnostics.
+  if (/^(导入记录超过|文件超过|输入内容超过|ZIP|暂不支持|未找到 ZIP|JSON 格式错误|JSONL 格式错误|无法识别输入格式|键值格式错误|Grok 字典键)/.test(message)) return message;
+  return '读取失败，或文件不是支持的凭据格式 / ZIP';
 }
 
 $('convertBtn').addEventListener('click', runConversion);
 $('downloadBtn').addEventListener('click', downloadCurrent);
 const sessionFetchButton = $('sessionFetchBtn');
 if (sessionFetchButton) sessionFetchButton.addEventListener('click', () => {
-  const popup = window.open('https://chatgpt.com/api/auth/session', '_blank', 'noopener,noreferrer');
-  if (!popup) showToast('Session 页面被浏览器拦截，请允许弹窗后重试');
-  else showToast('ChatGPT Session 页面已打开');
+  window.open('https://chatgpt.com/api/auth/session', '_blank', 'noopener,noreferrer');
+  showToast('已请求打开 ChatGPT Session 页面；若未出现，请允许弹窗后重试');
 });
 let targetRefreshTimerV2;
 function refreshTargetFromInputV2() {
   const preferred = $('targetFormat').value;
   const next = refreshTargetOptions(state.source, preferred);
+  if (state.target !== next) invalidateResultV2();
   state.target = next;
   if (next) $('outputTitle').textContent = formatNames[next] + ' 配置';
 }
@@ -970,13 +1094,38 @@ $('inputText').addEventListener('input', () => {
 });
 setRoute('session', 'cpa');
 function resetVerificationV2() {
+  verificationViewV2 = null;
+  verificationFilterV2 = 'all';
+  verificationPageV2 = 0;
   $('verificationBar').innerHTML = '<div class="verification-head"><div class="verification-summary"><strong>离线验签</strong><span class="verification-badge">等待转换</span><span>转换后显示账号身份与验签状态</span></div><div class="verification-source">JWKS SNAPSHOT<br>' + escapeHtmlV2(JWKS_SNAPSHOT_DATE_V2) + '</div></div><div class="verification-accounts"><div class="verification-empty">转换后将在这里显示 Email / ID、平台 / 套餐和过期时间</div></div>';
 }
 resetVerificationV2();
+$('verificationBar').addEventListener('change', event => {
+  if (event.target.id !== 'verificationFilter' || !verificationViewV2) return;
+  verificationFilterV2 = event.target.value;
+  verificationPageV2 = 0;
+  renderVerificationV2(verificationViewV2.counts, verificationViewV2.meta);
+  $('verificationFilter').focus?.();
+});
+$('verificationBar').addEventListener('click', event => {
+  const step = Number(event.target.dataset?.verificationPage);
+  if (!verificationViewV2 || ![-1, 1].includes(step)) return;
+  verificationPageV2 = Math.max(0, verificationPageV2 + step);
+  renderVerificationV2(verificationViewV2.counts, verificationViewV2.meta);
+  $('verificationBar').scrollIntoView({ block: 'nearest' });
+  $('verificationBar').focus?.({ preventScroll: true });
+});
 $('targetFormat').addEventListener('change', e => {
   state.target = e.target.value;
   $('outputTitle').textContent = formatNames[state.target] + ' 配置';
   invalidateResultV2();
+});
+['normalizeCheck', 'verifyCheck', 'rejectForgedCheck', 'stripCheck', 'prettyCheck'].forEach(id => {
+  $(id).addEventListener('change', () => {
+    $('rejectForgedCheck').disabled = !$('verifyCheck').checked;
+    $('rejectForgedCheck').title = $('verifyCheck').checked ? '' : '先开启离线验证 JWT，才能拦截无效 Token';
+    invalidateResultV2();
+  });
 });
 
 globalThis.SessionForgeCore = Object.freeze({

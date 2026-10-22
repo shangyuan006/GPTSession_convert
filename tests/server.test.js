@@ -1,8 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
 
 const {
   REDIRECT_URI,
+  CALLBACK_TTL_MS,
   callbacks,
   createServer,
   exchangeRateLimits
@@ -61,6 +65,7 @@ test('serves allowlisted static assets and a health endpoint', async () => {
     const assets = [
       ['/static/app.css', 'text/css; charset=utf-8'],
       ['/static/app.js', 'text/javascript; charset=utf-8'],
+      ['/static/credentials.js', 'text/javascript; charset=utf-8'],
       ['/static/jwks.js', 'text/javascript; charset=utf-8']
     ];
 
@@ -249,4 +254,74 @@ test('rejects invalid token exchange timeout configuration', () => {
   assert.throws(() => createServer({ tokenTimeoutMs: 0 }), /positive number/);
   assert.throws(() => createServer({ tokenTimeoutMs: Number.NaN }), /positive number/);
   assert.throws(() => createServer({ tokenTimeoutMs: Number.POSITIVE_INFINITY }), /positive number/);
+});
+
+test('pending states remain readable and expired states are removed', async () => {
+  await withServer(async baseUrl => {
+    const state = 'P'.repeat(48);
+    callbacks.set(state, { status: 'pending', savedAt: Date.now(), code: '', error: '' });
+    const pending = await fetch(`${baseUrl}/oauth-status?state=${state}`);
+    assert.deepEqual(await readJson(pending), { code: '', error: '' });
+    assert.ok(callbacks.has(state));
+    callbacks.get(state).savedAt = Date.now() - CALLBACK_TTL_MS - 1;
+    const expired = await fetch(`${baseUrl}/oauth-status?state=${state}`);
+    assert.equal(expired.status, 404);
+    assert.equal(callbacks.has(state), false);
+  });
+});
+
+test('state capacity is bounded and untrusted mutations are rejected', async () => {
+  await withServer(async baseUrl => {
+    for (const endpoint of ['oauth-state', 'exchange']) {
+      const blocked = await fetch(`${baseUrl}/${endpoint}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://example.com' },
+        body: '{}'
+      });
+      assert.equal(blocked.status, 403);
+    }
+    for (let i = 0; i < 1000; i += 1) callbacks.set(String(i), { status: 'pending', savedAt: Date.now() });
+    const full = await fetch(`${baseUrl}/oauth-state`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN },
+      body: JSON.stringify({ state: 'C'.repeat(48) })
+    });
+    assert.equal(full.status, 503);
+    assert.deepEqual(await readJson(full), { error: 'oauth_state_store_full' });
+    assert.equal(callbacks.size, 1000);
+  });
+});
+
+test('exchange rate limiting prevents excess provider requests', async () => {
+  let requests = 0;
+  await withServer(async baseUrl => {
+    for (let i = 0; i < 10; i += 1) {
+      const response = await fetch(`${baseUrl}/exchange`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN },
+        body: JSON.stringify({ code: 'demo-code', code_verifier: 'V'.repeat(96) })
+      });
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+    const blocked = await fetch(`${baseUrl}/exchange`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: ALLOWED_ORIGIN },
+      body: JSON.stringify({ code: 'demo-code', code_verifier: 'V'.repeat(96) })
+    });
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.headers.get('retry-after'), '60');
+    assert.equal(requests, 10);
+  }, { fetchImpl: async () => { requests += 1; return new Response('{"access_token":"mock"}'); } });
+});
+
+test('container healthcheck uses PORT and succeeds against a nondefault listener', async () => {
+  const dockerfile = fs.readFileSync(path.join(__dirname, '..', 'Dockerfile'), 'utf8');
+  const command = dockerfile.match(/CMD node -e "([^"\n]+)"/)[1];
+  await withServer(async baseUrl => {
+    const exit = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', command], {
+        env: { ...process.env, PORT: new URL(baseUrl).port }, stdio: 'ignore'
+      });
+      child.once('error', reject);
+      child.once('exit', resolve);
+    });
+    assert.equal(exit, 0);
+  });
 });
