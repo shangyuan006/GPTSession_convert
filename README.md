@@ -83,15 +83,14 @@ http://localhost:1455/
 
 服务默认只监听 `127.0.0.1`，不会向局域网开放。
 
-## 直接打开静态页面
+## 直接打开静态页面 / GitHub Pages
 
-直接打开 `index.html` 可以使用格式转换、文件导入、复制和下载功能。
+直接打开 `index.html` 或访问 GitHub Pages 静态部署版本，可以使用全部格式转换、文件导入、离线验签、复制下载功能，并支持**浏览器直连 OpenAI 的 OAuth 登录**（凭据不经过第三方中转服务器）：
 
-OAuth 功能建议通过 `http://localhost:1455/` 使用，因为 OAuth 回调地址固定为：
+- **设备码登录（纯静态模式默认推荐）**：浏览器直接向 OpenAI 申请一次性设备码，在 `https://auth.openai.com/codex/device` 输入授权后自动轮询并兑换 `refresh_token`，无需启动本地后端、无需复制回调地址（部分账号需先在 ChatGPT 安全设置中开启设备码登录）。
+- **PKCE 手动回调（兜底方式）**：浏览器直接生成 PKCE 登录链接；完成登录后若页面跳到 `http://localhost:1455/auth/callback?...` 提示无法访问，复制地址栏完整 URL 粘贴回输入框即可由浏览器直接完成兑换。
 
-```text
-http://localhost:1455/auth/callback
-```
+若希望自动接收 `http://localhost:1455/auth/callback` 回调而无需手动输入设备码或复制 URL，仍建议通过本地 `node server.js` 或 Docker 访问 `http://localhost:1455/`。
 
 ZIP 导入依赖现代浏览器的 DecompressionStream，建议使用最新版 Chrome 或 Edge。JWKS 快照保存在 `static/jwks.js`，验签时不会联网拉取公钥。
 
@@ -175,7 +174,7 @@ npm run check:jwks
 
 - Session、JSON 和转换结果默认在浏览器本地处理。
 - JWT 验签只使用页面内置的 JWKS 快照；未知 `kid`、未知 provider 或当前浏览器无法完成验签时默认禁止导出。快照轮换后应运行 `npm run update:jwks` 并重新发布页面。
-- OAuth 兑换由本地 `server.js` 代理到 OpenAI Token Endpoint。
+- OAuth 兑换在本地服务模式下由 `server.js` 代理到 OpenAI Token Endpoint；在 GitHub Pages 等纯静态模式下由用户浏览器直连 OpenAI 官方接口（依赖 OpenAI 端点的 CORS 策略），均不经过第三方中转服务器。
 - 本项目不包含数据库，不会主动保存账号和 token。
 - OAuth state 只在内存中短期保存，读取回调结果后立即删除。
 - 服务默认仅允许本机来源访问 OAuth API，并限制 token 兑换频率。

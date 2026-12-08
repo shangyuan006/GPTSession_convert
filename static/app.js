@@ -187,34 +187,98 @@ function showView(view) {
   target.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'start' });
   target.focus?.({ preventScroll: true });
 }
-const oauthServer = location.protocol === 'file:' ? 'http://localhost:1455' : location.origin;
-const oauthConfig = { clientId: 'app_EMoamEEZ73f0CkXaXp7hrann', redirectUri: 'http://localhost:1455/auth/callback', scope: 'openid profile email offline_access', authorizationUrl: 'https://auth.openai.com/oauth/authorize', stateTtlMs: 600000 };
+function isLoopbackOriginV2(origin) {
+  try {
+    const hostname = new URL(origin).hostname.toLowerCase();
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1' || hostname === '[::1]';
+  } catch (_) {
+    return false;
+  }
+}
+const oauthLocalCandidate = location.protocol === 'file:' || ((location.protocol === 'http:' || location.protocol === 'https:') && isLoopbackOriginV2(location.origin));
+const oauthServer = location.protocol === 'file:' ? 'http://localhost:1455' : (oauthLocalCandidate ? location.origin : '');
+const oauthConfig = {
+  clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
+  redirectUri: 'http://localhost:1455/auth/callback',
+  scope: 'openid profile email offline_access',
+  authorizationUrl: 'https://auth.openai.com/oauth/authorize',
+  tokenUrl: 'https://auth.openai.com/oauth/token',
+  deviceUserCodeUrl: 'https://auth.openai.com/api/accounts/deviceauth/usercode',
+  deviceTokenUrl: 'https://auth.openai.com/api/accounts/deviceauth/token',
+  deviceVerificationUrl: 'https://auth.openai.com/codex/device',
+  deviceRedirectUri: 'https://auth.openai.com/deviceauth/callback',
+  stateTtlMs: 600000,
+  deviceTtlMs: 900000,
+  minDevicePollIntervalMs: 5000,
+  directTimeoutMs: 15000
+};
+const oauthTransport = { mode: oauthLocalCandidate ? 'local' : 'direct', uiMode: 'device' };
 const oauthState = { verifier: '', challenge: '', state: '', nonce: '', link: '', stage: 'idle', pollTimer: null, pollGeneration: 0 };
+const oauthDeviceState = { deviceAuthId: '', userCode: '', verificationUrl: oauthConfig.deviceVerificationUrl, intervalMs: 5000, expiresAt: 0, pollTimer: null, pollGeneration: 0, active: false };
+function syncOauthTransportUiV2() {
+  const direct = oauthTransport.mode === 'direct';
+  const showDevice = direct && oauthTransport.uiMode === 'device';
+  $('oauthModeSwitch').hidden = !direct;
+  $('oauthDeviceSection').hidden = !showDevice;
+  $('oauthPkceSection').hidden = showDevice;
+  $('oauthDeviceModeBtn').classList.toggle('active', showDevice);
+  $('oauthDeviceModeBtn').setAttribute('aria-selected', String(showDevice));
+  $('oauthPkceModeBtn').classList.toggle('active', direct && !showDevice);
+  $('oauthPkceModeBtn').setAttribute('aria-selected', String(direct && !showDevice));
+  $('oauthCode').placeholder = direct
+    ? '登录后页面跳转到 localhost:1455 提示无法访问，请复制地址栏完整回调 URL 粘贴到这里'
+    : '登录完成后自动填入，也可以粘贴回调 URL 或 code';
+  if (direct) {
+    $('oauthEnvironment').textContent = '浏览器直连模式：OAuth 请求直接发往 OpenAI，不经过第三方服务器。推荐用「设备码登录」（免复制回调）；如账号未开启设备码权限，可切换「PKCE 手动回调」。';
+  }
+}
+function setOauthUiModeV2(mode) {
+  oauthTransport.uiMode = mode === 'pkce' ? 'pkce' : 'device';
+  syncOauthTransportUiV2();
+  syncOauthButtonsV2();
+}
 function syncOauthButtonsV2() {
   const busy = oauthState.stage === 'generating' || oauthState.stage === 'exchanging';
+  const hasDeviceCode = Boolean(oauthDeviceState.userCode);
+  const deviceWaiting = Boolean(oauthDeviceState.pollTimer) || oauthDeviceState.active;
   $('oauthUrlBtn').disabled = busy;
   $('oauthOpenBtn').disabled = busy || !oauthState.link;
   $('oauthExchangeBtn').disabled = busy || !oauthState.verifier || !$('oauthCode').value.trim();
+  $('oauthDeviceStartBtn').disabled = busy;
+  $('oauthDeviceCancelBtn').disabled = busy || (!deviceWaiting && !hasDeviceCode);
+  $('oauthDeviceCopyBtn').disabled = !hasDeviceCode;
+  $('oauthDeviceOpenBtn').disabled = !hasDeviceCode;
   $('oauthCopyBtn').disabled = !oauthResultV2 || state.result !== oauthResultV2;
   $('oauthResultBtn').disabled = $('oauthCopyBtn').disabled;
 }
 function setOauthStageV2(stage, message, expand = false) {
-  const labels = { idle: '未开始', generating: '生成链接中', waiting: '等待登录', callback: '已收到回调', exchanging: '正在兑换', complete: '已完成', stale: '结果已清除', error: '需要重试', expired: '已过期' };
+  const labels = { idle: '未开始', generating: '生成中', waiting: '等待登录', callback: '已收到回调', exchanging: '正在兑换', complete: '已完成', stale: '结果已清除', error: '需要重试', expired: '已过期' };
   oauthState.stage = stage;
   $('oauthStatus').textContent = labels[stage] || stage;
   if (message) $('oauthOutput').textContent = message;
   if (expand) $('oauthView').open = true;
   syncOauthButtonsV2();
 }
+syncOauthTransportUiV2();
 const oauthConfigReady = (async () => {
+  if (!oauthLocalCandidate || !oauthServer) {
+    oauthTransport.mode = 'direct';
+    syncOauthTransportUiV2();
+    return oauthConfig;
+  }
   try {
     const response = await fetch(`${oauthServer}/oauth-config`);
     if (!response.ok) throw new Error('service_unavailable');
     const config = await response.json();
     if (config && typeof config === 'object') Object.assign(oauthConfig, config);
+    oauthTransport.mode = 'local';
     $('oauthEnvironment').textContent = '本地 OAuth 服务已连接。登录和凭据兑换会连接 OpenAI；格式转换仍在浏览器内完成。';
+    syncOauthTransportUiV2();
   } catch (_) {
-    $('oauthEnvironment').textContent = `格式转换可离线使用。OAuth 需先启动本地服务（${oauthServer}），再连接 OpenAI 完成登录。`;
+    oauthTransport.mode = 'direct';
+    stopCallbackPolling();
+    syncOauthTransportUiV2();
+    syncOauthButtonsV2();
   }
   return oauthConfig;
 })();
@@ -245,9 +309,49 @@ function extractOauthCode(value) {
   if (returnedState && oauthState.state && returnedState !== oauthState.state) throw new Error('OAuth state 不匹配');
   return url.searchParams.get('code') || '';
 }
+function extractOauthErrorV2(data, status) {
+  if (data && typeof data === 'object') {
+    if (typeof data.error_description === 'string' && data.error_description) return data.error_description;
+    if (data.error && typeof data.error === 'object' && typeof data.error.message === 'string' && data.error.message) return data.error.message;
+    if (typeof data.error === 'string' && data.error) return data.error;
+    if (typeof data.message === 'string' && data.message) return data.message;
+  }
+  return `HTTP ${status}`;
+}
+async function fetchWithTimeoutV2(url, options = {}, timeoutMs = oauthConfig.directTimeoutMs) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, controller ? Object.assign({}, options, { signal: controller.signal }) : options);
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw new Error('请求超时，请检查网络连接后重试');
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 function persistOauth() {
   try {
-    sessionStorage.setItem('session-forge.oauth', JSON.stringify({ verifier: oauthState.verifier, challenge: oauthState.challenge, state: oauthState.state, nonce: oauthState.nonce, link: oauthState.link }));
+    sessionStorage.setItem('session-forge.oauth', JSON.stringify({
+      flow: 'pkce',
+      verifier: oauthState.verifier,
+      challenge: oauthState.challenge,
+      state: oauthState.state,
+      nonce: oauthState.nonce,
+      link: oauthState.link
+    }));
+  } catch (_) {}
+}
+function persistDeviceOauthV2() {
+  try {
+    sessionStorage.setItem('session-forge.oauth', JSON.stringify({
+      flow: 'device',
+      deviceAuthId: oauthDeviceState.deviceAuthId,
+      userCode: oauthDeviceState.userCode,
+      verificationUrl: oauthDeviceState.verificationUrl,
+      intervalMs: oauthDeviceState.intervalMs,
+      expiresAt: oauthDeviceState.expiresAt
+    }));
   } catch (_) {}
 }
 function clearPersistedOauth() {
@@ -258,13 +362,33 @@ function stopCallbackPolling() {
   oauthState.pollTimer = null;
   oauthState.pollGeneration += 1;
 }
-function expireOauthV2(message) {
+function stopDevicePollingV2() {
+  clearTimeout(oauthDeviceState.pollTimer);
+  oauthDeviceState.pollTimer = null;
+  oauthDeviceState.pollGeneration += 1;
+  oauthDeviceState.active = false;
+}
+function resetDeviceOauthV2() {
+  stopDevicePollingV2();
+  oauthDeviceState.deviceAuthId = '';
+  oauthDeviceState.userCode = '';
+  oauthDeviceState.expiresAt = 0;
+  $('oauthDeviceCode').value = '';
+}
+function resetPkceOauthV2() {
   stopCallbackPolling();
-  clearPersistedOauth();
   oauthState.verifier = '';
+  oauthState.challenge = '';
+  oauthState.state = '';
+  oauthState.nonce = '';
   oauthState.link = '';
   $('oauthLink').value = '';
   $('oauthCode').value = '';
+}
+function expireOauthV2(message) {
+  resetPkceOauthV2();
+  resetDeviceOauthV2();
+  clearPersistedOauth();
   setOauthStageV2('expired', message);
 }
 async function registerOauthState() {
@@ -275,6 +399,42 @@ async function registerOauthState() {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+}
+async function exchangeOauthTokenDirectV2({ code, verifier, redirectUri }) {
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    client_id: oauthConfig.clientId,
+    code,
+    code_verifier: verifier,
+    redirect_uri: redirectUri
+  });
+  const response = await fetchWithTimeoutV2(oauthConfig.tokenUrl, {
+    method: 'POST',
+    headers: {
+      'Accept': 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded'
+    },
+    body
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(extractOauthErrorV2(data, response.status));
+  return data;
+}
+async function finalizeOauthTokensV2(data, { expectedNonce = '', options, isCurrent }) {
+  if (data.id_token && expectedNonce && jwtPayload(data.id_token).nonce !== expectedNonce) {
+    throw new Error('OAuth nonce 校验失败');
+  }
+  clearPersistedOauth();
+  resetPkceOauthV2();
+  resetDeviceOauthV2();
+  if (!isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
+  const prepared = await prepareConversionV2(data, options, isCurrent);
+  if (!prepared || !isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
+  commitConversionV2(prepared);
+  oauthResultV2 = state.result;
+  setOauthStageV2('complete', data.refresh_token
+    ? `已生成含 refresh_token 的 ${formatNames[options.target]} 配置。完整结果已显示在上方，可查看、复制或下载。`
+    : '配置已生成，但服务未返回 refresh_token。请检查上方结果。');
 }
 function startCallbackPolling() {
   stopCallbackPolling();
@@ -312,9 +472,153 @@ function startCallbackPolling() {
   };
   poll();
 }
+async function exchangeDeviceCodeV2(authorizationCode, codeVerifier) {
+  let generation = resultGenerationV2;
+  try {
+    resetDeviceOauthV2();
+    invalidateResultV2({ status: 'VERIFY' });
+    generation = resultGenerationV2;
+    const isCurrent = () => generation === resultGenerationV2;
+    const options = conversionOptionsV2('session');
+    setOauthStageV2('exchanging', '已收到 OpenAI 设备授权，正在兑换并验证凭据…', true);
+    const data = await exchangeOauthTokenDirectV2({
+      code: authorizationCode,
+      verifier: codeVerifier,
+      redirectUri: oauthConfig.deviceRedirectUri
+    });
+    await finalizeOauthTokensV2(data, { options, isCurrent });
+  } catch (error) {
+    if (generation === resultGenerationV2) showConversionErrorV2(error);
+    setOauthStageV2('error', `OAuth 设备码兑换失败：${error.message}。请重新获取设备码，或切换“PKCE 手动回调”。`, true);
+  } finally {
+    syncOauthButtonsV2();
+  }
+}
+function startDevicePollingV2() {
+  stopDevicePollingV2();
+  oauthDeviceState.active = true;
+  const generation = oauthDeviceState.pollGeneration;
+  let consecutiveNetworkErrors = 0;
+  let intervalMs = Math.max(Number(oauthConfig.minDevicePollIntervalMs) || 0, Number(oauthDeviceState.intervalMs) || 5000);
+  const scheduleNext = delayMs => {
+    if (generation !== oauthDeviceState.pollGeneration || !oauthDeviceState.active) return;
+    oauthDeviceState.pollTimer = setTimeout(poll, delayMs);
+    syncOauthButtonsV2();
+  };
+  const poll = async () => {
+    oauthDeviceState.pollTimer = null;
+    if (!oauthDeviceState.deviceAuthId || !oauthDeviceState.userCode || generation !== oauthDeviceState.pollGeneration) return;
+    if (oauthDeviceState.expiresAt && Date.now() >= oauthDeviceState.expiresAt) {
+      return expireOauthV2('设备码已过期，请重新点击“获取设备码”。');
+    }
+    try {
+      const response = await fetchWithTimeoutV2(oauthConfig.deviceTokenUrl, {
+        method: 'POST',
+        headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          device_auth_id: oauthDeviceState.deviceAuthId,
+          user_code: oauthDeviceState.userCode
+        })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (generation !== oauthDeviceState.pollGeneration) return;
+      consecutiveNetworkErrors = 0;
+      if (response.ok) {
+        const authorizationCode = typeof data.authorization_code === 'string' ? data.authorization_code.trim() : '';
+        const codeVerifier = typeof data.code_verifier === 'string' ? data.code_verifier.trim() : '';
+        if (!authorizationCode || !codeVerifier) {
+          resetDeviceOauthV2();
+          clearPersistedOauth();
+          return setOauthStageV2('error', 'OpenAI 返回的设备授权数据不完整，请重新获取设备码。', true);
+        }
+        stopDevicePollingV2();
+        clearPersistedOauth();
+        await exchangeDeviceCodeV2(authorizationCode, codeVerifier);
+        return;
+      }
+      if (response.status === 403 || response.status === 404) {
+        return scheduleNext(intervalMs);
+      }
+      if (response.status === 429) {
+        intervalMs = Math.min(intervalMs * 2, 30000);
+        return scheduleNext(intervalMs);
+      }
+      resetDeviceOauthV2();
+      clearPersistedOauth();
+      setOauthStageV2('error', `设备码授权失败：${extractOauthErrorV2(data, response.status)}。请重新获取设备码或切换“PKCE 手动回调”。`, true);
+    } catch (error) {
+      if (generation !== oauthDeviceState.pollGeneration) return;
+      consecutiveNetworkErrors += 1;
+      if (consecutiveNetworkErrors >= 3) {
+        resetDeviceOauthV2();
+        clearPersistedOauth();
+        return setOauthStageV2('error', `设备码轮询中断：${error.message || '网络请求失败'}。如浏览器拦截跨域请求，请改用本地服务。`, true);
+      }
+      scheduleNext(intervalMs);
+    }
+  };
+  scheduleNext(intervalMs);
+}
+$('oauthDeviceModeBtn').addEventListener('click', () => setOauthUiModeV2('device'));
+$('oauthPkceModeBtn').addEventListener('click', () => setOauthUiModeV2('pkce'));
+$('oauthDeviceStartBtn').addEventListener('click', async () => {
+  const button = $('oauthDeviceStartBtn');
+  if (button.disabled) return;
+  resetPkceOauthV2();
+  resetDeviceOauthV2();
+  clearPersistedOauth();
+  setOauthStageV2('generating', '正在向 OpenAI 申请一次性设备码…', true);
+  try {
+    await oauthConfigReady;
+    const response = await fetchWithTimeoutV2(oauthConfig.deviceUserCodeUrl, {
+      method: 'POST',
+      headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_id: oauthConfig.clientId })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractOauthErrorV2(data, response.status));
+    const deviceAuthId = typeof data.device_auth_id === 'string' ? data.device_auth_id.trim() : '';
+    const userCode = typeof (data.user_code || data.usercode) === 'string' ? String(data.user_code || data.usercode).trim() : '';
+    if (!deviceAuthId || !userCode) throw new Error('OpenAI 未返回有效的设备码');
+    const parsedInterval = Number(data.interval);
+    const minInterval = Number(oauthConfig.minDevicePollIntervalMs) || 0;
+    const intervalMs = Number.isFinite(parsedInterval) && parsedInterval > 0 ? Math.max(minInterval, parsedInterval * 1000) : Math.max(minInterval, 5000);
+    const parsedExpiry = data.expires_at ? Date.parse(data.expires_at) : Number.NaN;
+    oauthDeviceState.deviceAuthId = deviceAuthId;
+    oauthDeviceState.userCode = userCode;
+    oauthDeviceState.verificationUrl = oauthConfig.deviceVerificationUrl;
+    oauthDeviceState.intervalMs = intervalMs;
+    oauthDeviceState.expiresAt = Number.isFinite(parsedExpiry) && parsedExpiry > Date.now() ? parsedExpiry : (Date.now() + Number(oauthConfig.deviceTtlMs || 900000));
+    $('oauthDeviceCode').value = userCode;
+    persistDeviceOauthV2();
+    setOauthStageV2('waiting', '设备码已生成（15 分钟内有效）。请复制设备码并打开 OpenAI 设备登录页输入授权，本页会自动轮询并生成配置。');
+    startDevicePollingV2();
+  } catch (error) {
+    resetDeviceOauthV2();
+    clearPersistedOauth();
+    setOauthStageV2('error', `设备码获取失败：${error.message}。若无法直连 OpenAI，可切换“PKCE 手动回调”或使用本地服务。`, true);
+  } finally {
+    syncOauthButtonsV2();
+  }
+});
+$('oauthDeviceCancelBtn').addEventListener('click', () => {
+  resetDeviceOauthV2();
+  clearPersistedOauth();
+  setOauthStageV2('idle', '已取消设备码等待，可重新获取设备码。');
+});
+$('oauthDeviceCopyBtn').addEventListener('click', () => {
+  if (!oauthDeviceState.userCode) return showToast('请先获取设备码');
+  copyWithToast(oauthDeviceState.userCode, '设备码已复制到剪贴板');
+});
+$('oauthDeviceOpenBtn').addEventListener('click', () => {
+  if (!oauthDeviceState.userCode) return showToast('请先获取设备码');
+  window.open(oauthDeviceState.verificationUrl || oauthConfig.deviceVerificationUrl, '_blank', 'noopener,noreferrer');
+  showToast('已请求打开 OpenAI 设备登录页，请粘贴设备码完成登录');
+});
 $('oauthUrlBtn').addEventListener('click', async () => {
   const button = $('oauthUrlBtn');
   if (button.disabled) return;
+  resetDeviceOauthV2();
   stopCallbackPolling();
   $('oauthCode').value = '';
   oauthState.link = '';
@@ -329,17 +633,25 @@ $('oauthUrlBtn').addEventListener('click', async () => {
     const url = new URL(oauthConfig.authorizationUrl);
     url.search = new URLSearchParams({ client_id: oauthConfig.clientId, redirect_uri: oauthConfig.redirectUri, response_type: 'code', scope: oauthConfig.scope, code_challenge: oauthState.challenge, code_challenge_method: 'S256', state: oauthState.state, nonce: oauthState.nonce }).toString();
     oauthState.link = url.toString();
-    await registerOauthState();
-    $('oauthLink').value = oauthState.link;
-    persistOauth();
-    setOauthStageV2('waiting', '链接已生成。请打开登录页，完成登录后回调会自动填入。');
-    startCallbackPolling();
+    if (oauthTransport.mode === 'local') {
+      await registerOauthState();
+      $('oauthLink').value = oauthState.link;
+      persistOauth();
+      setOauthStageV2('waiting', '链接已生成。请打开登录页，完成登录后回调会自动填入。');
+      startCallbackPolling();
+    } else {
+      $('oauthLink').value = oauthState.link;
+      persistOauth();
+      setOauthStageV2('waiting', '链接已生成。请打开登录页完成登录；页面跳转到 localhost:1455 提示无法访问后，复制地址栏完整 URL 粘贴到第 2 步。');
+    }
   } catch (error) {
     clearPersistedOauth();
     oauthState.link = '';
     oauthState.verifier = '';
     $('oauthLink').value = '';
-    setOauthStageV2('error', `链接生成失败：${error.message}。请确认 ${oauthServer} 正在运行。`);
+    setOauthStageV2('error', oauthTransport.mode === 'local'
+      ? `链接生成失败：${error.message}。请确认 ${oauthServer} 正在运行。`
+      : `链接生成失败：${error.message}。`);
   } finally {
     syncOauthButtonsV2();
   }
@@ -351,6 +663,7 @@ $('oauthExchangeBtn').addEventListener('click', async () => {
   button.disabled = true;
   let generation = resultGenerationV2;
   try {
+    await oauthConfigReady;
     const code = extractOauthCode($('oauthCode').value);
     if (!code) throw new Error('请先完成登录或粘贴回调 URL');
     if (!oauthState.verifier) throw new Error('请先生成本次 OAuth 登录链接');
@@ -360,31 +673,23 @@ $('oauthExchangeBtn').addEventListener('click', async () => {
     const isCurrent = () => generation === resultGenerationV2;
     const options = conversionOptionsV2('session');
     setOauthStageV2('exchanging', '正在兑换并验证凭据…');
-    const response = await fetch(`${oauthServer}/exchange`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, code_verifier: oauthState.verifier })
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error_description || data.error || data.message || `HTTP ${response.status}`);
-    if (data.id_token && oauthState.nonce && jwtPayload(data.id_token).nonce !== oauthState.nonce) throw new Error('OAuth nonce 校验失败');
-    clearPersistedOauth();
-    stopCallbackPolling();
-    oauthState.verifier = '';
-    oauthState.challenge = '';
-    oauthState.state = '';
-    oauthState.nonce = '';
-    oauthState.link = '';
-    $('oauthLink').value = '';
-    $('oauthCode').value = '';
-    if (!isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
-    const prepared = await prepareConversionV2(data, options, isCurrent);
-    if (!prepared || !isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
-    commitConversionV2(prepared);
-    oauthResultV2 = state.result;
-    setOauthStageV2('complete', data.refresh_token
-      ? `已生成含 refresh_token 的 ${formatNames[options.target]} 配置。完整结果已显示在上方，可查看、复制或下载。`
-      : '配置已生成，但服务未返回 refresh_token。请检查上方结果。');
+    let data;
+    if (oauthTransport.mode === 'local') {
+      const response = await fetch(`${oauthServer}/exchange`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, code_verifier: oauthState.verifier })
+      });
+      data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(extractOauthErrorV2(data, response.status));
+    } else {
+      data = await exchangeOauthTokenDirectV2({
+        code,
+        verifier: oauthState.verifier,
+        redirectUri: oauthConfig.redirectUri
+      });
+    }
+    await finalizeOauthTokensV2(data, { expectedNonce: oauthState.nonce, options, isCurrent });
   } catch (error) {
     if (generation === resultGenerationV2) showConversionErrorV2(error);
     setOauthStageV2('error', `OAuth 获取失败：${error.message}。请检查登录状态或重新生成链接。`, true);
@@ -402,7 +707,40 @@ $('folderBtn').addEventListener('click', () => $('folderInput').click());
 $('fileInput').addEventListener('change', e => loadJsonFiles(e.target.files));
 $('folderInput').addEventListener('change', e => loadJsonFiles(e.target.files));
 const dz = $('dropZone'); dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); }); dz.addEventListener('dragleave', () => dz.classList.remove('drag')); dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); loadJsonFiles(e.dataTransfer.files); });
-try { const saved = JSON.parse(sessionStorage.getItem('session-forge.oauth') || 'null'); if (saved) { Object.assign(oauthState, saved); $('oauthLink').value = oauthState.link || ''; if (oauthState.state) { setOauthStageV2('waiting', '已恢复上次登录，正在等待回调。'); startCallbackPolling(); } } } catch (_) {}
+try {
+  const saved = JSON.parse(sessionStorage.getItem('session-forge.oauth') || 'null');
+  if (saved && saved.flow === 'device' && saved.deviceAuthId && saved.userCode) {
+    if (saved.expiresAt && Date.now() >= saved.expiresAt) {
+      clearPersistedOauth();
+    } else {
+      Object.assign(oauthDeviceState, {
+        deviceAuthId: saved.deviceAuthId,
+        userCode: saved.userCode,
+        verificationUrl: saved.verificationUrl || oauthConfig.deviceVerificationUrl,
+        intervalMs: Number(saved.intervalMs) || 5000,
+        expiresAt: Number(saved.expiresAt) || (Date.now() + oauthConfig.deviceTtlMs)
+      });
+      $('oauthDeviceCode').value = oauthDeviceState.userCode;
+      oauthTransport.uiMode = 'device';
+      syncOauthTransportUiV2();
+      setOauthStageV2('waiting', '已恢复上次设备码登录，正在继续等待 OpenAI 授权。');
+      startDevicePollingV2();
+    }
+  } else if (saved) {
+    Object.assign(oauthState, saved);
+    $('oauthLink').value = oauthState.link || '';
+    if (oauthState.state) {
+      if (oauthTransport.mode === 'local') {
+        setOauthStageV2('waiting', '已恢复上次登录，正在等待回调。');
+        startCallbackPolling();
+      } else {
+        oauthTransport.uiMode = 'pkce';
+        syncOauthTransportUiV2();
+        setOauthStageV2('waiting', '已恢复上次登录链接。完成登录后请复制 localhost:1455 回调 URL 粘贴到第 2 步。');
+      }
+    }
+  }
+} catch (_) {}
 syncOauthButtonsV2();
 
 const jwksSnapshotV2 = globalThis.SESSION_FORGE_JWKS;

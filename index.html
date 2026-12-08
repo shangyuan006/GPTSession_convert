@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Session Forge · 会话转换工具</title>
   <meta name="description" content="在本地完成 OpenAI/Grok OAuth、CPA、Sub2API 与多种凭据格式转换。" />
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="static/app.css">
 </head>
 <body>
@@ -18,7 +19,7 @@
         <button data-nav="history" aria-label="转换记录" title="转换记录"><span class="nav-icon">◷</span><span>转换记录</span><span class="nav-short" aria-hidden="true">记录</span></button>
         <button data-nav="oauth" aria-label="OAuth Token" title="OAuth Token"><span class="nav-icon">↗</span><span>OAuth Token</span><span class="nav-short" aria-hidden="true">OAuth</span></button>
       </nav>
-      <div class="sidebar-footer"><div class="privacy"><i class="privacy-dot"></i><span>格式转换在浏览器本地完成<br>OAuth 登录通过本地服务连接 OpenAI</span></div></div>
+      <div class="sidebar-footer"><div class="privacy"><i class="privacy-dot"></i><span>格式转换在浏览器本地完成<br>OAuth 支持本地服务或浏览器直连 OpenAI</span></div></div>
     </aside>
     <main>
       <header class="topbar"><div></div><div class="top-actions"><div class="online"><i></i> LOCAL READY</div><button class="icon-btn" id="themeBtn" title="切换显示模式" aria-label="切换显示模式">☼</button></div></header>
@@ -44,14 +45,23 @@
         <details class="panel oauth-panel" id="oauthView" tabindex="-1">
           <summary class="oauth-summary"><span><strong>OAuth · 获取 refresh_token</strong><span class="oauth-subtitle">需要登录 OpenAI 时展开</span></span><span class="verification-badge" id="oauthStatus" role="status">未开始</span></summary>
           <div class="panel-body">
-            <p class="oauth-note" id="oauthEnvironment">格式转换无需联网；OAuth 需要本地服务，并将登录请求发送到 OpenAI。</p>
-            <ol class="oauth-steps">
-              <li><div class="oauth-step-head"><h2>生成登录链接</h2><button class="secondary" id="oauthUrlBtn">生成登录链接</button></div><label class="field"><span>本次登录链接</span><textarea id="oauthLink" readonly placeholder="生成后可复制到浏览器打开" aria-label="本次 OAuth 登录链接"></textarea></label></li>
-              <li><div class="oauth-step-head"><h2>登录并接收回调</h2><button class="secondary" id="oauthOpenBtn" disabled>打开登录页</button></div><label class="field"><span>回调 URL / OAuth Code</span><textarea id="oauthCode" placeholder="登录完成后自动填入，也可以粘贴回调 URL 或 code" aria-label="OAuth 回调 URL 或 Code"></textarea></label></li>
-              <li><div class="oauth-step-head"><h2>生成目标配置</h2><button class="primary" id="oauthExchangeBtn" disabled>获取并转换</button></div><p class="oauth-note">结果统一显示在上方输出区，使用当前目标格式和转换选项。</p></li>
+            <p class="oauth-note" id="oauthEnvironment">格式转换无需联网；OAuth 支持本地服务自动回调或浏览器直连 OpenAI。</p>
+            <div class="oauth-mode-switch" id="oauthModeSwitch" role="tablist" aria-label="OAuth 登录方式" hidden>
+              <button class="oauth-mode-btn active" id="oauthDeviceModeBtn" type="button" data-oauth-mode="device" role="tab" aria-selected="true">设备码登录（推荐）</button>
+              <button class="oauth-mode-btn" id="oauthPkceModeBtn" type="button" data-oauth-mode="pkce" role="tab" aria-selected="false">PKCE 手动回调</button>
+            </div>
+            <ol class="oauth-steps" id="oauthDeviceSection" hidden>
+              <li><div class="oauth-step-head"><h2>获取一次性设备码</h2><div class="oauth-inline-actions"><button class="primary" id="oauthDeviceStartBtn" type="button">获取设备码</button><button class="secondary" id="oauthDeviceCancelBtn" type="button" disabled>取消等待</button></div></div><label class="field"><span>一次性设备码</span><div class="oauth-code-row"><input id="oauthDeviceCode" type="text" readonly placeholder="点击“获取设备码”生成" aria-label="一次性设备码" /><button class="secondary" id="oauthDeviceCopyBtn" type="button" disabled>复制设备码</button></div></label></li>
+              <li><div class="oauth-step-head"><h2>前往 OpenAI 输入设备码授权</h2><button class="secondary" id="oauthDeviceOpenBtn" type="button" disabled>打开设备登录页</button></div><p class="oauth-note">在 OpenAI 页面（<code>https://auth.openai.com/codex/device</code>）登录并输入上方设备码；若账号未开启设备码登录，可在 ChatGPT 安全设置中开启或切换到“PKCE 手动回调”。</p></li>
+              <li><div class="oauth-step-head"><h2>自动轮询并生成目标配置</h2></div><p class="oauth-note">完成授权后，本页会自动向 OpenAI 兑换 <code>refresh_token</code>，使用当前目标格式与验签选项输出到上方结果区。</p></li>
             </ol>
-            <div class="oauth-output"><p id="oauthOutput" role="status">等待生成 OAuth 登录链接</p></div>
-            <div class="result-actions"><button class="secondary" id="oauthResultBtn" disabled>查看转换结果</button><button class="secondary" id="oauthCopyBtn" disabled>复制配置</button></div>
+            <ol class="oauth-steps" id="oauthPkceSection">
+              <li><div class="oauth-step-head"><h2>生成登录链接</h2><button class="secondary" id="oauthUrlBtn" type="button">生成登录链接</button></div><label class="field"><span>本次登录链接</span><textarea id="oauthLink" readonly placeholder="生成后可复制到浏览器打开" aria-label="本次 OAuth 登录链接"></textarea></label></li>
+              <li><div class="oauth-step-head"><h2>登录并接收回调</h2><button class="secondary" id="oauthOpenBtn" type="button" disabled>打开登录页</button></div><label class="field"><span>回调 URL / OAuth Code</span><textarea id="oauthCode" placeholder="登录完成后自动填入，也可以粘贴回调 URL 或 code" aria-label="OAuth 回调 URL 或 Code"></textarea></label></li>
+              <li><div class="oauth-step-head"><h2>生成目标配置</h2><button class="primary" id="oauthExchangeBtn" type="button" disabled>获取并转换</button></div><p class="oauth-note">结果统一显示在上方输出区，使用当前目标格式和转换选项。</p></li>
+            </ol>
+            <div class="oauth-output"><p id="oauthOutput" role="status">等待开始 OAuth 登录</p></div>
+            <div class="result-actions"><button class="secondary" id="oauthResultBtn" type="button" disabled>查看转换结果</button><button class="secondary" id="oauthCopyBtn" type="button" disabled>复制配置</button></div>
           </div>
         </details>
         <section class="history" id="historyView" tabindex="-1"><div class="section-head"><div class="section-title">最近转换</div><button class="section-link" id="clearHistoryBtn">清除记录</button></div><div class="history-list" id="historyList"><div class="history-row"><div class="history-main"><div class="file-icon">JS</div><div><div class="history-name">等待第一次转换</div><div class="history-detail">仅保存本页最近 4 次转换的时间与大小</div></div></div><div class="history-mode">—</div><div class="history-time">—</div><div class="status">READY</div></div></div></section>

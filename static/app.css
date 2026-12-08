@@ -488,6 +488,16 @@ body.dark .verification-export.blocked { color: #fda29b; }
 .oauth-steps li::before { content: counter(oauth-step); position: absolute; left: 0; top: 4px; width: 23px; height: 23px; display: grid; place-items: center; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font: 12px var(--mono); }
 .oauth-step-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
 .oauth-step-head h2 { font-size: 13px; margin: 0; }
+.oauth-mode-switch { display: inline-flex; flex-wrap: wrap; gap: 4px; margin: 14px 0 2px; padding: 4px; border: 1px solid var(--line); border-radius: 9px; background: rgba(255, 255, 255, .38); }
+body.dark .oauth-mode-switch { background: rgba(255, 255, 255, .035); }
+.oauth-mode-btn { border: 0; border-radius: 7px; background: transparent; color: var(--ink-soft); padding: 8px 12px; font-size: 12px; font-weight: 600; transition: background .15s ease, color .15s ease; }
+.oauth-mode-btn:hover { background: rgba(255, 255, 255, .62); color: var(--ink); }
+body.dark .oauth-mode-btn:hover { background: rgba(255, 255, 255, .06); }
+.oauth-mode-btn.active { background: var(--accent); color: var(--accent-ink); }
+.oauth-inline-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.oauth-code-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: stretch; }
+.oauth-code-row input { flex: 1 1 200px; min-width: 0; font: 700 16px/1.4 var(--mono); letter-spacing: .12em; }
+.oauth-note code { font-family: var(--mono); font-size: 11px; }
 .field > span { color: var(--ink-soft); font-size: 11px; }
 .oauth-output p { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); font-size: 12px; line-height: 1.6; }
 .oauth-note { margin: 0; overflow-wrap: anywhere; }

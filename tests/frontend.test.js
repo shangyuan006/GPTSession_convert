@@ -7,7 +7,7 @@ const zlib = require('node:zlib');
 const path = require('node:path');
 const projectRoot = path.join(__dirname, '..');
 
-function createHarness({ savedOauth, fetchImpl } = {}) {
+function createHarness({ savedOauth, fetchImpl, location: customLocation } = {}) {
   const elements = new Map();
   const defaults = new Set(['prettyCheck', 'normalizeCheck', 'verifyCheck', 'rejectForgedCheck']);
   const createElement = id => ({
@@ -45,7 +45,7 @@ function createHarness({ savedOauth, fetchImpl } = {}) {
   const context = {
     console,
     document,
-    location: { protocol: 'http:', origin: 'http://localhost:1455' },
+    location: customLocation || { protocol: 'http:', origin: 'http://localhost:1455' },
     navigator: {},
     window: { open: () => ({}) },
     sessionStorage: {
@@ -537,4 +537,125 @@ test('large verification batches paginate without truncating exported accounts',
   assert.match(harness.getElement('verificationBar').innerHTML, /account-104@example.com/);
   assert.doesNotMatch(harness.getElement('verificationBar').innerHTML, /account-99@example.com/);
   assert.equal(harness.core.getState().batchOutputs.length, 105);
+});
+
+test('static public origins enter browser-direct OAuth mode without probing /oauth-config', async () => {
+  const requests = [];
+  const harness = createHarness({
+    location: { protocol: 'https:', origin: 'https://example.github.io' },
+    fetchImpl: async url => {
+      requests.push(String(url));
+      return new Response('{}');
+    }
+  });
+  await vm.runInContext('oauthConfigReady', harness.context);
+  assert.deepEqual(requests, []);
+  assert.equal(harness.getElement('oauthModeSwitch').hidden, false);
+  assert.equal(harness.getElement('oauthDeviceSection').hidden, false);
+  assert.equal(harness.getElement('oauthPkceSection').hidden, true);
+  assert.match(harness.getElement('oauthEnvironment').textContent, /浏览器直连模式/);
+});
+
+test('browser-direct device code auth polls OpenAI, exchanges tokens, and converts into main output', async () => {
+  const requests = [];
+  let tokenPollCount = 0;
+  const harness = createHarness({
+    location: { protocol: 'https:', origin: 'https://example.github.io' },
+    fetchImpl: async (url, options = {}) => {
+      const target = String(url);
+      requests.push({ url: target, method: options.method || 'GET', body: options.body });
+      if (target === 'https://auth.openai.com/api/accounts/deviceauth/usercode') {
+        return new Response(JSON.stringify({
+          device_auth_id: 'dev-auth-id-123',
+          user_code: 'ABCD-EFGH',
+          interval: '0.01',
+          expires_at: new Date(Date.now() + 60000).toISOString()
+        }), { status: 200 });
+      }
+      if (target === 'https://auth.openai.com/api/accounts/deviceauth/token') {
+        tokenPollCount += 1;
+        if (tokenPollCount === 1) {
+          return new Response(JSON.stringify({ error: { code: 'deviceauth_authorization_pending' } }), { status: 403 });
+        }
+        return new Response(JSON.stringify({
+          authorization_code: 'device-auth-code',
+          code_verifier: 'V'.repeat(64),
+          code_challenge: 'challenge'
+        }), { status: 200 });
+      }
+      if (target === 'https://auth.openai.com/oauth/token') {
+        return new Response(JSON.stringify({
+          access_token: 'device-direct-access',
+          refresh_token: 'device-direct-refresh'
+        }), { status: 200 });
+      }
+      throw new Error('Unexpected fetch: ' + target);
+    }
+  });
+  vm.runInContext('oauthConfig.minDevicePollIntervalMs = 5;', harness.context);
+  await harness.getElement('oauthDeviceStartBtn').click();
+  assert.equal(harness.getElement('oauthDeviceCode').value, 'ABCD-EFGH');
+  assert.equal(harness.getElement('oauthStatus').textContent, '等待登录');
+  assert.equal(harness.getElement('oauthDeviceOpenBtn').disabled, false);
+
+  const deadline = Date.now() + 2000;
+  while (harness.getElement('oauthStatus').textContent !== '已完成' && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(harness.getElement('oauthStatus').textContent, '已完成');
+  assert.equal(tokenPollCount, 2);
+  const exchangeCall = requests.find(item => item.url === 'https://auth.openai.com/oauth/token');
+  assert.ok(exchangeCall);
+  assert.equal(exchangeCall.body.get('redirect_uri'), 'https://auth.openai.com/deviceauth/callback');
+  assert.equal(exchangeCall.body.get('code'), 'device-auth-code');
+  assert.equal(JSON.parse(harness.core.getState().result).refresh_token, 'device-direct-refresh');
+  assert.equal(harness.getElement('oauthCopyBtn').disabled, false);
+});
+
+test('browser-direct PKCE mode generates links without /oauth-state and exchanges directly against OpenAI', async () => {
+  const requests = [];
+  const harness = createHarness({
+    location: { protocol: 'https:', origin: 'https://example.github.io' },
+    fetchImpl: async (url, options = {}) => {
+      requests.push({ url: String(url), body: options.body });
+      if (String(url) === 'https://auth.openai.com/oauth/token') {
+        return new Response(JSON.stringify({
+          access_token: 'pkce-direct-access',
+          refresh_token: 'pkce-direct-refresh'
+        }), { status: 200 });
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    }
+  });
+  harness.getElement('oauthPkceModeBtn').click();
+  assert.equal(harness.getElement('oauthPkceSection').hidden, false);
+  await harness.getElement('oauthUrlBtn').click();
+  assert.deepEqual(requests, []);
+  const generated = new URL(harness.getElement('oauthLink').value);
+  const stateParam = generated.searchParams.get('state');
+  assert.ok(stateParam);
+  assert.equal(harness.getElement('oauthStatus').textContent, '等待登录');
+
+  harness.getElement('oauthCode').value = `http://localhost:1455/auth/callback?code=direct-code&state=${stateParam}`;
+  harness.getElement('oauthCode').listeners.input();
+  assert.equal(harness.getElement('oauthExchangeBtn').disabled, false);
+  await harness.getElement('oauthExchangeBtn').click();
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://auth.openai.com/oauth/token');
+  assert.equal(requests[0].body.get('code'), 'direct-code');
+  assert.equal(requests[0].body.get('redirect_uri'), 'http://localhost:1455/auth/callback');
+  assert.equal(harness.getElement('oauthStatus').textContent, '已完成');
+  assert.equal(JSON.parse(harness.core.getState().result).refresh_token, 'pkce-direct-refresh');
+});
+
+test('loopback origins fall back to browser-direct mode when local OAuth service is unavailable', async () => {
+  const harness = createHarness({
+    location: { protocol: 'http:', origin: 'http://localhost:8080' },
+    fetchImpl: async () => new Response('not found', { status: 404 })
+  });
+  await vm.runInContext('oauthConfigReady', harness.context);
+  assert.equal(harness.getElement('oauthModeSwitch').hidden, false);
+  assert.equal(harness.getElement('oauthDeviceSection').hidden, false);
+  assert.equal(harness.getElement('oauthPkceSection').hidden, true);
 });
