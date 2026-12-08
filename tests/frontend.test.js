@@ -659,3 +659,23 @@ test('loopback origins fall back to browser-direct mode when local OAuth service
   assert.equal(harness.getElement('oauthDeviceSection').hidden, false);
   assert.equal(harness.getElement('oauthPkceSection').hidden, true);
 });
+
+test('OpenAI OAuth falls back to CPA instead of dropping tokens when a Grok-only target is selected', async () => {
+  const harness = createHarness();
+  harness.context.setMode('grok');
+  assert.equal(harness.core.getState().target, 'grok2api');
+  vm.runInContext("oauthState.verifier = 'V'.repeat(96); oauthState.nonce = '';", harness.context);
+  harness.getElement('oauthCode').value = 'grok-target-code';
+  harness.getElement('oauthCode').listeners.input();
+  harness.context.fetch = async () => new Response(JSON.stringify({
+    access_token: 'openai-access-after-grok',
+    refresh_token: 'openai-refresh-preserved'
+  }));
+  await harness.getElement('oauthExchangeBtn').click();
+
+  assert.equal(harness.getElement('oauthStatus').textContent, '已完成');
+  assert.equal(harness.core.getState().target, 'cpa');
+  assert.equal(harness.getElement('targetFormat').value, 'cpa');
+  assert.equal(JSON.parse(harness.core.getState().result).refresh_token, 'openai-refresh-preserved');
+  assert.match(harness.getElement('oauthOutput').textContent, /已自动按 CPA 输出/);
+});

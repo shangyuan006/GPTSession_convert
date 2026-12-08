@@ -420,7 +420,21 @@ async function exchangeOauthTokenDirectV2({ code, verifier, redirectUri }) {
   if (!response.ok) throw new Error(extractOauthErrorV2(data, response.status));
   return data;
 }
-async function finalizeOauthTokensV2(data, { expectedNonce = '', options, isCurrent }) {
+function resolveOauthConversionOptionsV2() {
+  const options = conversionOptionsV2('session');
+  const supported = formatProviders[options.target];
+  let autoSwitchedFrom = '';
+  if (supported && !supported.includes('openai')) {
+    autoSwitchedFrom = options.target;
+    const fallback = state.source === 'cpa' ? 'sub2api' : 'cpa';
+    options.target = fallback;
+    state.target = fallback;
+    $('targetFormat').value = fallback;
+    $('outputTitle').textContent = formatNames[fallback] + ' 配置';
+  }
+  return { options, autoSwitchedFrom };
+}
+async function finalizeOauthTokensV2(data, { expectedNonce = '', options, autoSwitchedFrom = '', isCurrent }) {
   if (data.id_token && expectedNonce && jwtPayload(data.id_token).nonce !== expectedNonce) {
     throw new Error('OAuth nonce 校验失败');
   }
@@ -432,9 +446,12 @@ async function finalizeOauthTokensV2(data, { expectedNonce = '', options, isCurr
   if (!prepared || !isCurrent()) throw new Error('输入或转换选项已变化，本次 OAuth 结果未提交，请重新登录');
   commitConversionV2(prepared);
   oauthResultV2 = state.result;
+  const switchNote = autoSwitchedFrom
+    ? `原目标格式 ${formatNames[autoSwitchedFrom]} 仅支持 xAI，已自动按 ${formatNames[options.target]} 输出。`
+    : '';
   setOauthStageV2('complete', data.refresh_token
-    ? `已生成含 refresh_token 的 ${formatNames[options.target]} 配置。完整结果已显示在上方，可查看、复制或下载。`
-    : '配置已生成，但服务未返回 refresh_token。请检查上方结果。');
+    ? `${switchNote}已生成含 refresh_token 的 ${formatNames[options.target]} 配置。完整结果已显示在上方，可查看、复制或下载。`
+    : `${switchNote}配置已生成，但服务未返回 refresh_token。请检查上方结果。`);
 }
 function startCallbackPolling() {
   stopCallbackPolling();
@@ -479,14 +496,14 @@ async function exchangeDeviceCodeV2(authorizationCode, codeVerifier) {
     invalidateResultV2({ status: 'VERIFY' });
     generation = resultGenerationV2;
     const isCurrent = () => generation === resultGenerationV2;
-    const options = conversionOptionsV2('session');
+    const { options, autoSwitchedFrom } = resolveOauthConversionOptionsV2();
     setOauthStageV2('exchanging', '已收到 OpenAI 设备授权，正在兑换并验证凭据…', true);
     const data = await exchangeOauthTokenDirectV2({
       code: authorizationCode,
       verifier: codeVerifier,
       redirectUri: oauthConfig.deviceRedirectUri
     });
-    await finalizeOauthTokensV2(data, { options, isCurrent });
+    await finalizeOauthTokensV2(data, { options, autoSwitchedFrom, isCurrent });
   } catch (error) {
     if (generation === resultGenerationV2) showConversionErrorV2(error);
     setOauthStageV2('error', `OAuth 设备码兑换失败：${error.message}。请重新获取设备码，或切换“PKCE 手动回调”。`, true);
@@ -561,6 +578,15 @@ function startDevicePollingV2() {
 }
 $('oauthDeviceModeBtn').addEventListener('click', () => setOauthUiModeV2('device'));
 $('oauthPkceModeBtn').addEventListener('click', () => setOauthUiModeV2('pkce'));
+[$('oauthDeviceModeBtn'), $('oauthPkceModeBtn')].forEach((tab, index, tabs) => {
+  tab.addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + 1) % tabs.length;
+    tabs[next].focus?.();
+    tabs[next].click();
+  });
+});
 $('oauthDeviceStartBtn').addEventListener('click', async () => {
   const button = $('oauthDeviceStartBtn');
   if (button.disabled) return;
@@ -671,7 +697,7 @@ $('oauthExchangeBtn').addEventListener('click', async () => {
     invalidateResultV2({ status: 'VERIFY' });
     generation = resultGenerationV2;
     const isCurrent = () => generation === resultGenerationV2;
-    const options = conversionOptionsV2('session');
+    const { options, autoSwitchedFrom } = resolveOauthConversionOptionsV2();
     setOauthStageV2('exchanging', '正在兑换并验证凭据…');
     let data;
     if (oauthTransport.mode === 'local') {
@@ -689,7 +715,7 @@ $('oauthExchangeBtn').addEventListener('click', async () => {
         redirectUri: oauthConfig.redirectUri
       });
     }
-    await finalizeOauthTokensV2(data, { expectedNonce: oauthState.nonce, options, isCurrent });
+    await finalizeOauthTokensV2(data, { expectedNonce: oauthState.nonce, options, autoSwitchedFrom, isCurrent });
   } catch (error) {
     if (generation === resultGenerationV2) showConversionErrorV2(error);
     setOauthStageV2('error', `OAuth 获取失败：${error.message}。请检查登录状态或重新生成链接。`, true);

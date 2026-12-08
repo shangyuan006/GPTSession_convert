@@ -152,7 +152,7 @@ npm test
 npm run check:jwks
 ```
 
-需要更新快照时运行 `npm run update:jwks`，检查改动后重新执行完整测试。CI 会在 Node.js 22 和 24 上运行语法检查与测试，并验证 Docker 镜像可以构建；定时任务会检查 JWKS 是否需要轮换。
+需要手动更新快照时运行 `npm run update:jwks`，检查改动后重新执行完整测试。CI 会在 Node.js 22 和 24 上运行语法检查与测试，并验证 Docker 镜像可以构建；定时任务每日检查 OpenAI / xAI 的 JWKS，若检测到轮换会自动更新 `static/jwks.js`、运行测试、提交到 `master` 并部署 GitHub Pages（需在仓库 `Settings → Pages` 将发布源设为 `GitHub Actions`）。
 
 ## 参考项目与网站
 
